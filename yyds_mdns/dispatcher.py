@@ -279,14 +279,16 @@ def _infer_port_from_argv() -> Optional[int]:
                 bind_target = args[idx + 1]
                 if ":" in bind_target:
                     val = bind_target.rsplit(":", 1)[1]
-            elif arg.startswith("--bind="):
+            elif arg.startswith(("--bind=", "-b=")):
                 bind_target = arg.split("=", 1)[1]
                 if ":" in bind_target:
                     val = bind_target.rsplit(":", 1)[1]
-            elif arg == "runserver" and idx + 1 < len(args):
-                nxt = args[idx + 1]
-                if not nxt.startswith("-"):
+            elif arg == "runserver":
+                for nxt in args[idx + 1 :]:
+                    if nxt.startswith("-"):
+                        continue
                     val = nxt.rsplit(":", 1)[-1]
+                    break
 
             if val and val.isdigit():
                 p = int(val)

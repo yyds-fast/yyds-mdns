@@ -27,6 +27,7 @@ from yyds_mdns.core.engine import _create_async_zeroconf, _create_zeroconf
 from yyds_mdns.core.exceptions import MDNSResolutionTimeoutError, YYDSMDNSError
 from yyds_mdns.core.net_utils import is_valid_ipv4
 from yyds_mdns.core.service import (
+    MAX_DNS_LABEL_BYTES,
     encode_mdns_hostname,
     infer_url_scheme,
     normalize_host_name,
@@ -185,6 +186,10 @@ def _build_full_service_name(name: str, stype: str) -> Tuple[str, str]:
         raise YYDSMDNSError("Host or service name cannot be empty.")
 
     clean_name = normalize_host_name(name, service_type=stype)
+    if len(clean_name.encode("utf-8")) > MAX_DNS_LABEL_BYTES:
+        raise YYDSMDNSError(
+            f"Service or host name '{clean_name}' exceeds {MAX_DNS_LABEL_BYTES} bytes."
+        )
     return f"{clean_name}.{stype}", clean_name
 
 
@@ -269,7 +274,12 @@ async def _async_resolve_service_or_host(
                 if svc_task.result():
                     return _format_service_info(ainfo)
             # Service lookup did not succeed -> wait for pure host fallback
-            return await host_task
+            try:
+                return await host_task
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
 
         # Host lookup finished first
         host_res = (
@@ -291,8 +301,13 @@ async def _async_resolve_service_or_host(
             return host_res
 
         # Host lookup returned None -> wait for remaining service lookup
-        if await svc_task:
-            return _format_service_info(ainfo)
+        try:
+            if await svc_task:
+                return _format_service_info(ainfo)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
         return None
     finally:
         pending = [t for t in tasks if not t.done()]
@@ -453,14 +468,18 @@ class MDNSResolver:
 
             def _fetch_one(item: Tuple[str, str]) -> Optional[Dict[str, Any]]:
                 t, n = item
-                cached = ServiceInfo(t, n)
                 try:
-                    if cached.load_from_cache(zc) and cached.parsed_addresses():
-                        return _format_service_info(cached)
+                    if isinstance(zc, Zeroconf):
+                        try:
+                            cached = ServiceInfo(t, n)
+                            if cached.load_from_cache(zc) and cached.parsed_addresses():
+                                return _format_service_info(cached)
+                        except Exception:
+                            pass
+                    info = zc.get_service_info(t, n, timeout=followup_ms)
+                    return _format_service_info(info) if info else None
                 except Exception:
-                    pass
-                info = zc.get_service_info(t, n, timeout=followup_ms)
-                return _format_service_info(info) if info else None
+                    return None
 
             if len(targets) == 1:
                 single = _fetch_one(targets[0])
@@ -477,7 +496,10 @@ class MDNSResolver:
                 except Exception:
                     pass
             if owns_zc:
-                zc.close()
+                try:
+                    zc.close()
+                except Exception:
+                    pass
 
     @_DualMethod
     def resolve(
@@ -504,16 +526,30 @@ class MDNSResolver:
 
         try:
             if isinstance(zc, Zeroconf):
-                cached = ServiceInfo(stype, full_service_name)
+                try:
+                    cached = ServiceInfo(stype, full_service_name)
+                except Exception as err:
+                    raise YYDSMDNSError(
+                        f"Invalid service name '{full_service_name}': {err}"
+                    ) from err
                 if cached.load_from_cache(zc) and cached.parsed_addresses():
                     return _format_service_info(cached)
 
             zc_loop: Optional[asyncio.AbstractEventLoop] = getattr(zc, "loop", None)
+            try:
+                current_loop: Optional[asyncio.AbstractEventLoop] = (
+                    asyncio.get_running_loop()
+                )
+            except RuntimeError:
+                current_loop = None
+
             if (
                 fallback_host_lookup
                 and AddressResolverIPv4 is not None
                 and isinstance(zc, Zeroconf)
                 and zc_loop is not None
+                and zc_loop is not current_loop
+                and zc_loop.is_running()
             ):
                 fut = asyncio.run_coroutine_threadsafe(
                     _async_resolve_service_or_host(
@@ -550,7 +586,10 @@ class MDNSResolver:
             return None
         finally:
             if owns_zc:
-                zc.close()
+                try:
+                    zc.close()
+                except Exception:
+                    pass
 
     @_DualMethod
     async def async_discover(
@@ -577,19 +616,30 @@ class MDNSResolver:
             if not targets:
                 return []
 
+            sem = asyncio.Semaphore(16)
+
             async def _async_fetch_one(
                 item: Tuple[str, str],
             ) -> Optional[Dict[str, Any]]:
                 t, n = item
-                info = AsyncServiceInfo(t, n)
-                try:
-                    if info.load_from_cache(azc.zeroconf) and info.parsed_addresses():
-                        return _format_service_info(info)
-                except Exception:
-                    pass
-                if await info.async_request(azc.zeroconf, timeout=followup_ms):
-                    return _format_service_info(info)
-                return None
+                async with sem:
+                    try:
+                        info = AsyncServiceInfo(t, n)
+                        try:
+                            if (
+                                info.load_from_cache(azc.zeroconf)
+                                and info.parsed_addresses()
+                            ):
+                                return _format_service_info(info)
+                        except Exception:
+                            pass
+                        if await info.async_request(azc.zeroconf, timeout=followup_ms):
+                            return _format_service_info(info)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return None
+                    return None
 
             resolved = await asyncio.gather(*(_async_fetch_one(t) for t in targets))
             return [r for r in resolved if r is not None]
@@ -600,7 +650,10 @@ class MDNSResolver:
                 except Exception:
                     pass
             if owns_azc:
-                await azc.async_close()
+                try:
+                    await azc.async_close()
+                except Exception:
+                    pass
 
     @_DualMethod
     async def async_resolve(
@@ -623,7 +676,12 @@ class MDNSResolver:
             azc, owns_azc = _create_async_zeroconf(), True
 
         try:
-            info = AsyncServiceInfo(stype, full_service_name)
+            try:
+                info = AsyncServiceInfo(stype, full_service_name)
+            except Exception as err:
+                raise YYDSMDNSError(
+                    f"Invalid service name '{full_service_name}': {err}"
+                ) from err
             if isinstance(azc.zeroconf, Zeroconf):
                 if info.load_from_cache(azc.zeroconf) and info.parsed_addresses():
                     return _format_service_info(info)
@@ -654,4 +712,7 @@ class MDNSResolver:
             return None
         finally:
             if owns_azc:
-                await azc.async_close()
+                try:
+                    await azc.async_close()
+                except Exception:
+                    pass

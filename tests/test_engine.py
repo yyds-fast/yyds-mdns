@@ -510,6 +510,114 @@ class TestMDNSEngine(unittest.TestCase):
 
         asyncio.run(run_async_rename())
 
+    def test_stop_prevents_zombie_watcher_resurrection_and_unlockless_refresh_recovery(
+        self,
+    ):
+        import threading as _threading
+
+        # 1. Sync engine stop() during an in-flight watcher tick must NOT spawn a zombie watcher
+        cfg = MDNSServiceConfig(name="zombie-watch-sync", port=18131, ip="127.0.0.1")
+        entered_reg = _threading.Event()
+        release_reg = _threading.Event()
+        reg_calls = 0
+
+        def slow_zc(ip=None):
+            nonlocal reg_calls
+            zc = MagicMock()
+
+            def _reg(info, **kw):
+                nonlocal reg_calls
+                reg_calls += 1
+                if reg_calls == 1:
+                    raise OSError("initial failure")
+                entered_reg.set()
+                release_reg.wait(timeout=2.0)
+
+            zc.register_service.side_effect = _reg
+            return zc
+
+        with patch("yyds_mdns.core.engine._create_zeroconf", side_effect=slow_zc):
+            eng = MDNSEngine(
+                cfg,
+                use_worker_lock=False,
+                verbose=False,
+                strict=False,
+                watch_interval=0.02,
+            )
+            self.assertFalse(eng.start())
+            self.assertTrue(entered_reg.wait(timeout=1.5))
+
+            stopper = _threading.Thread(target=eng.stop)
+            stopper.start()
+            release_reg.set()
+            stopper.join(timeout=2.0)
+
+            self.assertFalse(eng.is_registered)
+            self.assertIsNone(eng._watch_thread)
+            self.assertTrue(eng._stopping)
+
+        # 2. Manual refresh() recovery works when use_worker_lock=False (sync & async)
+        with patch("yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.10"):
+            cfg_s = MDNSServiceConfig(name="unlockless-sync", port=18132)
+        zc1 = MagicMock()
+        zc_err = MagicMock()
+        zc_err.register_service.side_effect = OSError("blip")
+        zc2 = MagicMock()
+        with patch(
+            "yyds_mdns.core.engine._create_zeroconf", side_effect=[zc1, zc_err, zc2]
+        ):
+            eng_s = MDNSEngine(cfg_s, use_worker_lock=False, verbose=False)
+            self.assertTrue(eng_s.start())
+            with patch(
+                "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.99"
+            ):
+                self.assertFalse(eng_s.refresh())
+                self.assertFalse(eng_s.is_registered)
+                self.assertTrue(eng_s.refresh())
+                self.assertTrue(eng_s.is_registered)
+                self.assertEqual(cfg_s.ip, "192.168.1.99")
+            eng_s.stop()
+
+        async def run_async_unlockless():
+            with patch(
+                "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.10"
+            ):
+                cfg_a = MDNSServiceConfig(name="unlockless-async", port=18133)
+
+            def _mk_azc(fail=False):
+                azc = MagicMock()
+
+                async def _noop(*a, **k):
+                    return None
+
+                async def _boom(*a, **k):
+                    raise OSError("blip")
+
+                azc.async_register_service = MagicMock(
+                    side_effect=_boom if fail else _noop
+                )
+                azc.async_unregister_service = MagicMock(side_effect=_noop)
+                azc.async_close = MagicMock(side_effect=_noop)
+                return azc
+
+            with patch(
+                "yyds_mdns.core.engine._create_async_zeroconf",
+                side_effect=[_mk_azc(), _mk_azc(fail=True), _mk_azc()],
+            ):
+                eng_a = AsyncMDNSEngine(cfg_a, use_worker_lock=False, verbose=False)
+                self.assertTrue(await eng_a.start())
+                with patch(
+                    "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.88"
+                ):
+                    self.assertFalse(await eng_a.refresh())
+                    self.assertFalse(eng_a.is_registered)
+                    self.assertTrue(await eng_a.refresh())
+                    self.assertTrue(eng_a.is_registered)
+                    self.assertEqual(cfg_a.ip, "192.168.1.88")
+                await eng_a.stop()
+
+        asyncio.run(run_async_unlockless())
+
 
 if __name__ == "__main__":
     unittest.main()

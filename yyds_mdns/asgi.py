@@ -263,6 +263,8 @@ class ASGIMDNS:
                 try:
 
                     class _MDNSWrappedASGI(orig_cls):  # type: ignore[valid-type, misc]
+                        __slots__ = ()
+
                         async def __call__(
                             self_app: Any,
                             scope: Dict[str, Any],

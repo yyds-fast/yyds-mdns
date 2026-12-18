@@ -213,6 +213,8 @@ class MDNSEngine:
         self._lock_held = False
         self._owner_pid: Optional[int] = None
         self._atexit_registered = False
+        self._stopping = False
+        self._refresh_pending_recovery = False
         self._watch_stop = threading.Event()
         self._watch_thread: Optional[threading.Thread] = None
 
@@ -230,6 +232,8 @@ class MDNSEngine:
             self._lock_held = False
             self._owner_pid = None
             self._atexit_registered = False
+            self._stopping = False
+            self._refresh_pending_recovery = False
             if self._worker_lock is not None:
                 self._worker_lock.release()
 
@@ -247,7 +251,7 @@ class MDNSEngine:
             self._atexit_registered = False
 
     def _ensure_watcher(self) -> None:
-        if self.watch_interval <= 0:
+        if self.watch_interval <= 0 or self._stopping:
             return
         if self._watch_thread is not None and self._watch_thread.is_alive():
             return
@@ -268,6 +272,8 @@ class MDNSEngine:
 
     def _watch_loop(self) -> None:
         while not self._watch_stop.wait(timeout=self.watch_interval):
+            if self._stopping:
+                break
             try:
                 if self.is_registered:
                     self.refresh()
@@ -295,14 +301,16 @@ class MDNSEngine:
     def refresh(self) -> bool:
         """
         Re-probe LAN IP (in auto-IP mode) and dynamically update mDNS A-record if IP changed.
-        Closes old Zeroconf socket first (without sending TTL=0 Goodbye) to prevent self-conflict
-        and relies on RFC 6762 Cache-Flush announcement on the new interface.
+        Unregisters and closes old Zeroconf first before registering on the new interface so
+        Goodbye precedes the new announcement and avoids self-conflict.
         """
         with self._op_lock:
             self._reset_if_forked()
+            if self._stopping:
+                return False
             if not self.is_registered or self._zeroconf is None:
-                # Recover if a previous manual refresh failed mid-transition while still holding lock
-                if self._lock_held and self._owner_pid == os.getpid():
+                # Recover if a previous refresh failed mid-transition (both with and without worker lock)
+                if self._refresh_pending_recovery and self._owner_pid == os.getpid():
                     return self._start_locked(from_watcher=True)
                 return False
 
@@ -318,6 +326,7 @@ class MDNSEngine:
             self._zeroconf = None
             self._service_info = None
             self._is_registered = False
+            self._refresh_pending_recovery = True
 
             new_zc: Optional[Zeroconf] = None
             try:
@@ -332,6 +341,7 @@ class MDNSEngine:
                 self._zeroconf = new_zc
                 self._service_info = new_info
                 self._is_registered = True
+                self._refresh_pending_recovery = False
                 logger.info(
                     "mDNS service IP updated dynamically: %s (%s -> %s)",
                     self.config.url,
@@ -363,6 +373,10 @@ class MDNSEngine:
     def _start_locked(self, from_watcher: bool = False) -> bool:
         """Core registration logic. Caller MUST hold `self._op_lock`."""
         self._reset_if_forked()
+        if from_watcher and self._stopping:
+            return False
+        if not from_watcher:
+            self._stopping = False
         if self.is_registered:
             return True
 
@@ -372,7 +386,7 @@ class MDNSEngine:
                     "Worker lock already held. Skipping mDNS registration on this worker: %s",
                     self.config.service_name,
                 )
-                if not from_watcher and self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -394,12 +408,14 @@ class MDNSEngine:
             self._service_info = self._sync_renamed_service_info(zc, service_info)
 
             self._is_registered = True
+            self._refresh_pending_recovery = False
             logger.info(
                 "mDNS service registered: %s (%s)", self.config.url, self.config.ip
             )
             if self.verbose:
                 print_banner(self.config.url, self.config.ip)
-            self._ensure_watcher()
+            if not from_watcher and not self._stopping:
+                self._ensure_watcher()
             return True
         except NonUniqueNameException as err:
             self._cleanup_resources()
@@ -409,7 +425,7 @@ class MDNSEngine:
                     self.config.service_name,
                     err,
                 )
-                if self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -424,7 +440,7 @@ class MDNSEngine:
                     self.config.service_name,
                     err,
                 )
-                if self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -471,6 +487,7 @@ class MDNSEngine:
         self._service_info = None
         self._is_registered = False
         self._owner_pid = None
+        self._refresh_pending_recovery = False
 
         if self._worker_lock and self._lock_held:
             self._worker_lock.release()
@@ -478,6 +495,7 @@ class MDNSEngine:
 
     def stop(self) -> None:
         """Gracefully unregister mDNS service (Goodbye packet) and cleanup."""
+        self._stopping = True
         self._stop_watcher()
         with self._op_lock:
             self._cleanup_resources()
@@ -521,6 +539,8 @@ class AsyncMDNSEngine:
         self._lock_held = False
         self._owner_pid: Optional[int] = None
         self._atexit_registered = False
+        self._stopping = False
+        self._refresh_pending_recovery = False
         self._watch_task: Optional[asyncio.Task] = None
 
     def _get_op_lock(self) -> asyncio.Lock:
@@ -544,6 +564,8 @@ class AsyncMDNSEngine:
             self._lock_held = False
             self._owner_pid = None
             self._atexit_registered = False
+            self._stopping = False
+            self._refresh_pending_recovery = False
             self._watch_task = None
             if self._worker_lock is not None:
                 self._worker_lock.release()
@@ -562,7 +584,7 @@ class AsyncMDNSEngine:
             self._atexit_registered = False
 
     def _ensure_watcher(self) -> None:
-        if self.watch_interval <= 0:
+        if self.watch_interval <= 0 or self._stopping:
             return
         if self._watch_task is not None and not self._watch_task.done():
             return
@@ -582,8 +604,10 @@ class AsyncMDNSEngine:
 
     async def _watch_loop(self) -> None:
         try:
-            while True:
+            while not self._stopping:
                 await asyncio.sleep(self.watch_interval)
+                if self._stopping:
+                    break
                 try:
                     if self.is_registered:
                         await self.refresh()
@@ -596,6 +620,7 @@ class AsyncMDNSEngine:
 
     def _sync_cleanup(self) -> None:
         """Emergency synchronous cleanup on interpreter shutdown."""
+        self._stopping = True
         self._unregister_atexit()
         task = self._watch_task
         self._watch_task = None
@@ -618,6 +643,7 @@ class AsyncMDNSEngine:
         self._service_info = None
         self._is_registered = False
         self._owner_pid = None
+        self._refresh_pending_recovery = False
 
         if self._worker_lock and self._lock_held:
             self._worker_lock.release()
@@ -642,14 +668,16 @@ class AsyncMDNSEngine:
     async def refresh(self) -> bool:
         """
         Re-probe LAN IP (in auto-IP mode) and dynamically update mDNS A-record if IP changed.
-        Closes old AsyncZeroconf first (without sending TTL=0 Goodbye) to avoid self-conflict
-        and uses RFC 6762 Cache-Flush announcement on the new interface.
+        Unregisters and closes old AsyncZeroconf first before registering on the new interface so
+        Goodbye precedes the new announcement and avoids self-conflict.
         """
         async with self._get_op_lock():
             self._reset_if_forked()
+            if self._stopping:
+                return False
             if not self.is_registered or self._async_zeroconf is None:
                 # Call unlocked `_start_locked` directly — `asyncio.Lock` is NOT re-entrant!
-                if self._lock_held and self._owner_pid == os.getpid():
+                if self._refresh_pending_recovery and self._owner_pid == os.getpid():
                     return await self._start_locked(from_watcher=True)
                 return False
 
@@ -665,6 +693,7 @@ class AsyncMDNSEngine:
             self._async_zeroconf = None
             self._service_info = None
             self._is_registered = False
+            self._refresh_pending_recovery = True
 
             new_azc: Optional[AsyncZeroconf] = None
             try:
@@ -679,6 +708,7 @@ class AsyncMDNSEngine:
                 self._async_zeroconf = new_azc
                 self._service_info = new_info
                 self._is_registered = True
+                self._refresh_pending_recovery = False
                 logger.info(
                     "Async mDNS service IP updated dynamically: %s (%s -> %s)",
                     self.config.url,
@@ -711,6 +741,10 @@ class AsyncMDNSEngine:
     async def _start_locked(self, from_watcher: bool = False) -> bool:
         """Core async registration logic. Caller MUST hold `self._get_op_lock()`."""
         self._reset_if_forked()
+        if from_watcher and self._stopping:
+            return False
+        if not from_watcher:
+            self._stopping = False
         if self.is_registered:
             return True
 
@@ -720,7 +754,7 @@ class AsyncMDNSEngine:
                     "Worker lock already held. Skipping async mDNS registration on this worker: %s",
                     self.config.service_name,
                 )
-                if not from_watcher and self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -744,6 +778,7 @@ class AsyncMDNSEngine:
             )
 
             self._is_registered = True
+            self._refresh_pending_recovery = False
             logger.info(
                 "Async mDNS service registered: %s (%s)",
                 self.config.url,
@@ -751,7 +786,8 @@ class AsyncMDNSEngine:
             )
             if self.verbose:
                 print_banner(self.config.url, self.config.ip)
-            self._ensure_watcher()
+            if not from_watcher and not self._stopping:
+                self._ensure_watcher()
             return True
         except NonUniqueNameException as err:
             await self._cleanup_resources()
@@ -761,7 +797,7 @@ class AsyncMDNSEngine:
                     self.config.service_name,
                     err,
                 )
-                if self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -776,7 +812,7 @@ class AsyncMDNSEngine:
                     self.config.service_name,
                     err,
                 )
-                if self.watch_interval > 0:
+                if not from_watcher and not self._stopping and self.watch_interval > 0:
                     self._register_atexit()
                     self._ensure_watcher()
                 return False
@@ -828,6 +864,7 @@ class AsyncMDNSEngine:
         self._service_info = None
         self._is_registered = False
         self._owner_pid = None
+        self._refresh_pending_recovery = False
 
         if self._worker_lock and self._lock_held:
             self._worker_lock.release()
@@ -835,6 +872,7 @@ class AsyncMDNSEngine:
 
     async def stop(self) -> None:
         """Gracefully unregister mDNS service asynchronously and close."""
+        self._stopping = True
         await self._stop_watcher()
         async with self._get_op_lock():
             await self._cleanup_resources()

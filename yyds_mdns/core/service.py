@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 from zeroconf import ServiceInfo
 
-from yyds_mdns.core.exceptions import YYDSMDNSError
+from yyds_mdns.core.exceptions import MDNSNetworkError, YYDSMDNSError
 from yyds_mdns.core.net_utils import (
     get_lan_ip,
     get_mac_suffix,
@@ -33,7 +33,7 @@ def resolve_port(port: Optional[int] = None, default: int = 8000) -> int:
     Resolve port number from argument or standard environment variables (PORT, SERVER_PORT, WEB_PORT).
     """
     if port is not None:
-        if isinstance(port, bool):
+        if isinstance(port, (bool, float)):
             raise ValueError(
                 f"Port must be an integer between 1 and 65535, got {port!r}"
             )
@@ -166,7 +166,20 @@ def _encode_host_label(raw_label: str) -> str:
     so browsers resolving `http://客厅音箱.local:8000` (which query `xn--...local.`)
     match the registered mDNS A-record.
     """
-    cleaned = re.sub(r"[\s_:/?#\[\]@!$&'()*+,;=]+", "-", raw_label.strip())
+    stripped = raw_label.strip()
+    if not stripped:
+        return ""
+
+    stripped_low = stripped.lower()
+    # Preserve already-valid ASCII RFC 1123 labels (including IDNA ACE `xn--...` Punycode labels)
+    if stripped_low.isascii() and _ASCII_HOST_LABEL_REGEX.match(stripped_low):
+        if len(stripped_low) <= MAX_DNS_LABEL_BYTES:
+            return stripped_low
+        if not stripped_low.startswith("xn--"):
+            return stripped_low[:MAX_DNS_LABEL_BYTES].rstrip("-")
+        return ""
+
+    cleaned = re.sub(r"[\s_:/?#\[\]@!$&'()*+,;=]+", "-", stripped)
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-").lower()
     if not cleaned:
         return ""
@@ -411,7 +424,10 @@ class MDNSServiceConfig:
         """
         if not self.auto_ip:
             return False
-        new_ip = get_lan_ip(interface=self.interface)
+        try:
+            new_ip = get_lan_ip(interface=self.interface)
+        except MDNSNetworkError:
+            return False
         if (
             new_ip != self.ip
             and is_valid_ipv4(new_ip)
@@ -431,7 +447,7 @@ class MDNSServiceConfig:
         Returns True if `self.server` changed and needs A-record update.
         """
         suffix = f".{self.protocol}"
-        if not info.name.endswith(suffix):
+        if not info.name.lower().endswith(suffix.lower()):
             return False
         actual_instance = info.name[: -len(suffix)]
         if not actual_instance or actual_instance == self.name:

@@ -185,6 +185,39 @@ class TestService(unittest.TestCase):
         self.assertEqual(cfg_hyph.name, f"service-{cfg_hyph.device_suffix}")
         self.assertFalse(cfg_hyph.name.startswith("-"))
 
+    def test_punycode_preservation_float_port_and_interface_refresh_resilience(self):
+        from unittest.mock import patch
+        from yyds_mdns.core.exceptions import MDNSNetworkError
+        from yyds_mdns.core.service import encode_mdns_hostname
+
+        # Already-valid Punycode (`xn--...`) and double-hyphen labels must NOT be corrupted!
+        puny = "客厅音箱".encode("idna").decode("ascii")
+        self.assertEqual(encode_mdns_hostname(puny), f"{puny}.local.")
+        cfg_puny = MDNSServiceConfig(
+            name="demo", server=f"{puny}.local", port=8000, ip="127.0.0.1"
+        )
+        self.assertEqual(cfg_puny.server, f"{puny}.local.")
+        cfg_double_hyph = MDNSServiceConfig(name="my--app", port=8000, ip="127.0.0.1")
+        self.assertEqual(cfg_double_hyph.server, "my--app.local.")
+
+        # Float ports must raise ValueError instead of silently truncating
+        with self.assertRaises(ValueError):
+            MDNSServiceConfig(
+                name="app",
+                port=8000.5,
+                ip="127.0.0.1",  # type: ignore[arg-type]
+            )
+
+        # Transient disconnect on explicit interface returns False without crashing refresh_ip()
+        with patch("yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.10"):
+            cfg_iface = MDNSServiceConfig(name="nic-app", port=8000, interface="wlan0")
+        with patch(
+            "yyds_mdns.core.service.get_lan_ip",
+            side_effect=MDNSNetworkError("Interface 'wlan0' not found"),
+        ):
+            self.assertFalse(cfg_iface.refresh_ip())
+            self.assertEqual(cfg_iface.ip, "192.168.1.10")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -342,6 +342,48 @@ class TestResolver(unittest.TestCase):
                 MDNSResolver.discover(timeout=0.1)
             leak_zc.close.assert_called_once()
 
+    def test_malformed_record_isolation_overlong_name_and_punycode_url_resolve(self):
+        from yyds_mdns.core.exceptions import YYDSMDNSError
+
+        # 1. Overlong name fails fast with YYDSMDNSError BEFORE allocating Zeroconf
+        with patch("yyds_mdns.core.resolver._create_zeroconf") as mock_factory:
+            with self.assertRaises(YYDSMDNSError):
+                MDNSResolver.resolve("a" * 70, timeout=0.1)
+            mock_factory.assert_not_called()
+
+        # 2. One malformed LAN service record must NOT crash discover() or async_discover()
+        good_info = _make_service_info(name="good-svc", ip="192.168.1.44", port=8080)
+        mock_zc = MagicMock()
+
+        def fake_browser(zc, stype, listener):
+            listener.add_service(zc, stype, "a" * 70 + "._http._tcp.local.")
+            listener.add_service(zc, stype, "good-svc._http._tcp.local.")
+            return MagicMock()
+
+        def fake_get_info(t, n, timeout=1000):
+            if n == "good-svc._http._tcp.local.":
+                return good_info
+            raise RuntimeError("bad record")
+
+        mock_zc.get_service_info.side_effect = fake_get_info
+        with patch(
+            "yyds_mdns.core.resolver._create_zeroconf", return_value=mock_zc
+        ), patch("yyds_mdns.core.resolver.ServiceBrowser", side_effect=fake_browser):
+            found = MDNSResolver.discover(timeout=0.01)
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["ip"], "192.168.1.44")
+
+        # 3. Resolving Chinese service via its Punycode URL (e.g. from config.url) works!
+        if AddressResolverIPv4 is not None:
+            from yyds_mdns.core.engine import MDNSEngine
+            from yyds_mdns.core.service import MDNSServiceConfig
+
+            cfg_cn = MDNSServiceConfig(name="客厅音箱", port=18130, ip="127.0.0.1")
+            with MDNSEngine(cfg_cn, use_worker_lock=False, verbose=False):
+                res = MDNSResolver.resolve(cfg_cn.url, timeout=1.5)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["ip"], "127.0.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()

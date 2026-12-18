@@ -42,7 +42,12 @@ def _get_user_scope() -> str:
     if hasattr(os, "geteuid"):
         return str(os.geteuid())
     user = os.environ.get("USERNAME") or os.environ.get("USER") or "default"
-    return "".join(c if c.isascii() and c.isalnum() else "_" for c in user)
+    sanitized = "".join(c if c.isascii() and c.isalnum() else "_" for c in user).strip(
+        "_"
+    )
+    if not sanitized or sanitized != user:
+        return f"{sanitized or 'u'}_{_short_key_hash(user)}"
+    return sanitized
 
 
 class WorkerLock:

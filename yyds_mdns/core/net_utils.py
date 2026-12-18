@@ -84,6 +84,9 @@ IGNORED_IFACE_PATTERNS = (
     "geneve",
     "vxlan",
     "ovs-system",
+    "feth",
+    "cilium",
+    "kube-ipvs",
 )
 
 # Boundary-aware regex so short tokens like 'lo', 'tun', 'tap', 'wg' never
@@ -93,10 +96,10 @@ _IGNORED_IFACE_REGEX = re.compile(
     r"(?:^|[^a-z0-9])"
     r"(?:"
     r"lo\d*|loopback|docker\d*|podman\d*|br-[a-z0-9_.-]*|bridge\d*|"
-    r"veth[a-z0-9_.-]*|vethernet|"
+    r"veth[a-z0-9_.-]*|vethernet|feth\d*|"
     r"tun\d*|wintun[a-z0-9_.-]*|tunnel[a-z0-9_.-]*|tap\d*|utun\d*|wg\d*|wireguard|"
     r"openvpn[a-z0-9_.-]*|ovpn[a-z0-9_.-]*|"
-    r"tailscale\d*|zerotier[a-z0-9_.-]*|"
+    r"tailscale\d*|zerotier[a-z0-9_.-]*|zt[a-z0-9]{6,}|"
     r"warp|cloudflarewarp|nordlynx|anyconnect|pangp[a-z0-9_.-]*|"
     r"fortissl[a-z0-9_.-]*|softether[a-z0-9_.-]*|hamachi[a-z0-9_.-]*|radmin[a-z0-9_.-]*|"
     r"teredo|isatap|"
@@ -105,6 +108,7 @@ _IGNORED_IFACE_REGEX = re.compile(
     r"virbr\d*|xenbr\d*|lxcbr\d*|lxdbr\d*|orbstack[a-z0-9_.-]*|wsl\d*|hyper-v|"
     r"awdl\d*|llw\d*|anpi\d*|"
     r"dummy\d*|cni\d*|flannel[a-z0-9_.-]*|calico[a-z0-9_.-]*|cali[a-z0-9_.-]*|"
+    r"cilium[a-z0-9_.-]*|kube-ipvs\d*|"
     r"geneve\d*|vxlan\d*|ovs-system"
     r")"
     r"(?:$|[^a-z0-9])",
@@ -123,6 +127,7 @@ PHYSICAL_IFACE_PATTERNS = (
     "local area connection",
     "ethernet",
     "以太网",
+    "本地连接",
     "无线",
     "802.11",
 )
@@ -139,7 +144,7 @@ _PHYSICAL_DESC_REGEX = re.compile(
     r"(?:^|[^a-z0-9])"
     r"(?:ethernet|wi-fi|wifi|wireless|wlan|local area connection|802\.11)"
     r"(?:$|[^a-z0-9])"
-    r"|以太网|无线",
+    r"|以太网|本地连接|无线",
     re.IGNORECASE,
 )
 
@@ -359,13 +364,22 @@ def get_lan_ip(
                 f"Cannot bind to interface '{interface}': 'ifaddr' package is not installed."
             )
         target_low = interface.strip().lower()
+        matched_ips: List[str] = []
         for adapter in ifaddr.get_adapters():
             for ip_obj in adapter.ips:
                 if isinstance(ip_obj.ip, str) and is_valid_ipv4(ip_obj.ip):
                     _, all_names = _extract_adapter_labels(adapter, ip_obj)
                     if any(n.lower() == target_low for n in all_names):
-                        return ip_obj.ip
-        raise MDNSNetworkError(f"Interface '{interface}' not found or has no IPv4.")
+                        if ip_obj.ip not in matched_ips:
+                            matched_ips.append(ip_obj.ip)
+        if not matched_ips:
+            raise MDNSNetworkError(f"Interface '{interface}' not found or has no IPv4.")
+        if len(matched_ips) == 1:
+            return matched_ips[0]
+        # When an explicit interface has multiple IPv4s (e.g. APIPA 169.254.x.x + 192.168.x.x),
+        # prefer valid non-ignored LAN IPs over link-local/loopback addresses.
+        matched_ips.sort(key=lambda ip: score_adapter_ip("explicit", ip), reverse=True)
+        return matched_ips[0]
 
     # 3. Adapter-based smart ranking (preferred)
     candidates = get_adapter_candidates()
@@ -478,6 +492,7 @@ def get_mac_suffix(length: int = 4, interface: Optional[str] = None) -> str:
         raise ValueError(f"suffix length must be positive, got {length}")
 
     mac_hex: Optional[str] = None
+    local_admin_mac: Optional[str] = None
 
     # 1. Try reading directly from Linux sysfs if interface specified or primary interface available
     if interface:
@@ -488,10 +503,21 @@ def get_mac_suffix(length: int = 4, interface: Optional[str] = None) -> str:
         valid = [c for c in candidates if c[0] > 0]
         if valid:
             primary_adapter_name = valid[0][1]
-            mac_hex = _read_linux_interface_mac(primary_adapter_name)
+            sysfs_mac = _read_linux_interface_mac(primary_adapter_name)
+            if sysfs_mac:
+                try:
+                    first_octet = int(sysfs_mac[:2], 16)
+                except ValueError:
+                    first_octet = 0x01
+                is_multicast = bool(first_octet & 0x01)
+                is_local_admin = bool(first_octet & 0x02)
+                if not is_multicast:
+                    if not is_local_admin:
+                        mac_hex = sysfs_mac
+                    else:
+                        local_admin_mac = sysfs_mac
 
     # 2. uuid.getnode() — distinguish burned-in universal MAC vs locally-administered virtual MAC
-    local_admin_mac: Optional[str] = None
     if not mac_hex:
         try:
             node = uuid.getnode()
@@ -502,7 +528,7 @@ def get_mac_suffix(length: int = 4, interface: Optional[str] = None) -> str:
             if not is_multicast_random and formatted != "000000000000":
                 if not is_locally_administered:
                     mac_hex = formatted
-                else:
+                elif local_admin_mac is None:
                     local_admin_mac = formatted
         except Exception:
             pass

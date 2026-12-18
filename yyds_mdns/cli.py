@@ -422,6 +422,8 @@ def main() -> None:
         else:
             parser.print_help(sys.stderr)
             sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except MDNSServiceConflictError as err:
         _safe_print(
             f"\n❌ Conflict Error: {err}\n"

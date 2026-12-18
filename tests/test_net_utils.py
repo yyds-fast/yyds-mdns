@@ -210,6 +210,43 @@ class TestNetUtils(unittest.TestCase):
             mock_ifaddr.get_adapters.return_value = fake_dual
             self.assertEqual(get_lan_ip(), "192.168.10.2")
 
+    def test_interface_multi_ip_selection_new_adapters_and_randomized_sysfs_mac(self):
+        # 1. Explicit interface with both APIPA 169.254.x.x and LAN 192.168.x.x prefers LAN IP
+        multi_ip_adapter = [
+            SimpleNamespace(
+                name="eth0",
+                nice_name="eth0",
+                ips=[
+                    SimpleNamespace(ip="169.254.10.20", nice_name="eth0"),
+                    SimpleNamespace(ip="192.168.50.60", nice_name="eth0"),
+                ],
+            )
+        ]
+        with patch("yyds_mdns.core.net_utils.ifaddr") as mock_ifaddr:
+            mock_ifaddr.get_adapters.return_value = multi_ip_adapter
+            self.assertEqual(get_lan_ip(interface="eth0"), "192.168.50.60")
+
+        # 2. Additional physical / virtual adapter patterns (Chinese Windows, macOS feth, K8s, Linux ZeroTier)
+        self.assertEqual(score_adapter_ip("本地连接", "192.168.1.10"), 1500)
+        self.assertEqual(score_adapter_ip("feth1234", "192.168.1.10"), -500)
+        self.assertEqual(score_adapter_ip("cilium_host", "10.0.0.1"), -500)
+        self.assertEqual(score_adapter_ip("kube-ipvs0", "10.96.0.1"), -500)
+        self.assertEqual(score_adapter_ip("zt3j2k4l5m", "10.147.20.1"), -500)
+
+        # 3. Auto MAC lookup skips locally-administered randomized Linux sysfs MAC (0x02 bit set)
+        with patch(
+            "yyds_mdns.core.net_utils._read_linux_interface_mac",
+            return_value="da1122334455",
+        ), patch(
+            "yyds_mdns.core.net_utils.uuid.getnode", return_value=0xDA1122334455
+        ), patch(
+            "yyds_mdns.core.net_utils._get_system_machine_id",
+            return_value="stable-machine-id-xyz",
+        ):
+            s = get_mac_suffix(length=4)
+            self.assertNotEqual(s, "4455")
+            self.assertEqual(len(s), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

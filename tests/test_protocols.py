@@ -672,6 +672,42 @@ class TestProtocols(unittest.TestCase):
 
         self.assertFalse(mw_w.refresh())
 
+    def test_asgi_slotted_with_dict_inplace_and_runserver_flags_port_infer(self):
+        from yyds_mdns.dispatcher import infer_port
+
+        # Class with __slots__ including __dict__ (e.g. Litestar-like) must wrap in-place cleanly!
+        class SlottedWithDictASGI:
+            __slots__ = ("tag", "__dict__")
+
+            def __init__(self):
+                self.tag = "litestar"
+
+            async def __call__(self, scope, receive, send):
+                return self.tag
+
+        app = SlottedWithDictASGI()
+        mw = MDNS(
+            app,
+            name="slotted-dict-asgi",
+            port=18135,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+        )
+        self.assertIsInstance(mw, ASGIMDNS)
+        self.assertTrue(mw._wrapped_inplace)
+
+        # CLI port inference handles `runserver --noreload 0.0.0.0:8009` and `-b=0.0.0.0:8089`
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("PORT", "SERVER_PORT", "WEB_PORT"):
+                os.environ.pop(k, None)
+            with patch(
+                "sys.argv", ["manage.py", "runserver", "--noreload", "0.0.0.0:8009"]
+            ):
+                self.assertEqual(infer_port(), 8009)
+            with patch("sys.argv", ["gunicorn", "-b=0.0.0.0:8089", "app:app"]):
+                self.assertEqual(infer_port(), 8089)
+
 
 if __name__ == "__main__":
     unittest.main()

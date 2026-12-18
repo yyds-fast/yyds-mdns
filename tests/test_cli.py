@@ -264,6 +264,16 @@ class TestCLI(unittest.TestCase):
             _cmd_open(open_args)
             mock_open.assert_called_once_with("wss://192.168.1.30:9443")
 
+    def test_cli_main_keyboard_interrupt_exits_130(self):
+        from yyds_mdns.cli import main
+
+        with patch("sys.argv", ["yyds-mdns", "scan"]), patch(
+            "yyds_mdns.cli._cmd_scan", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+            self.assertEqual(ctx.exception.code, 130)
+
 
 if __name__ == "__main__":
     unittest.main()

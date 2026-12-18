@@ -104,6 +104,25 @@ class TestWorkerLock(unittest.TestCase):
         long_lock = WorkerLock("a" * 300)
         self.assertLessEqual(len(os.path.basename(long_lock.lock_file_path)), 100)
 
+    def test_windows_non_ascii_user_scope_distinct(self):
+        from yyds_mdns.core.lock import _get_user_scope
+
+        class FakeOS:
+            environ = {"USERNAME": "张三"}
+
+        with patch("yyds_mdns.core.lock.os", FakeOS):
+            s1 = _get_user_scope()
+        FakeOS.environ = {"USERNAME": "李四"}
+        with patch("yyds_mdns.core.lock.os", FakeOS):
+            s2 = _get_user_scope()
+        FakeOS.environ = {"USERNAME": "alice"}
+        with patch("yyds_mdns.core.lock.os", FakeOS):
+            s3 = _get_user_scope()
+
+        self.assertNotEqual(s1, s2)
+        self.assertTrue(s1.isascii() and s2.isascii())
+        self.assertEqual(s3, "alice")
+
 
 if __name__ == "__main__":
     unittest.main()
