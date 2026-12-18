@@ -36,6 +36,40 @@ _CLI_RUNNER_NAMES = frozenset(
         "manage",
     }
 )
+_ARGV_VALUE_FLAGS = frozenset(
+    {
+        "-b",
+        "--bind",
+        "-h",
+        "--host",
+        "-p",
+        "--port",
+        "-w",
+        "--workers",
+        "-k",
+        "--worker-class",
+        "-c",
+        "--config",
+        "--log-level",
+        "--log-config",
+        "--env-file",
+        "--app-dir",
+        "--reload-dir",
+        "--reload-include",
+        "--reload-exclude",
+        "--ssl-keyfile",
+        "--ssl-certfile",
+        "--uds",
+        "--fd",
+        "--root-path",
+        "--limit-concurrency",
+        "--backlog",
+        "--timeout-keep-alive",
+        "--access-logfile",
+        "--error-logfile",
+        "-m",
+    }
+)
 
 
 def _sanitize_dns_label(raw: str, max_len: int = 55) -> str:
@@ -141,15 +175,33 @@ def _infer_from_argv() -> str:
         if not is_runner:
             return _sanitize_dns_label(stem)
 
-        # Look for `module:app` target (e.g. `uvicorn my_shop.main:app`)
-        for arg in sys.argv[1:]:
+        # Look for `module:app` target (e.g. `uvicorn my_shop.main:app` or
+        # `gunicorn -b 0.0.0.0:8000 my_shop.wsgi:application`)
+        args = sys.argv[1:]
+        skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+                continue
             if arg.startswith("-"):
+                if "=" not in arg and arg in _ARGV_VALUE_FLAGS:
+                    skip_next = True
                 continue
             if ":" in arg and "/" not in arg and "\\" not in arg:
-                mod_part = arg.split(":", 1)[0].split(".")[-1]
-                candidate = _sanitize_dns_label(mod_part)
-                if candidate and candidate not in _CLI_RUNNER_NAMES:
-                    return candidate
+                mod_full, attr_part = arg.split(":", 1)
+                attr_clean = attr_part[:-2] if attr_part.endswith("()") else attr_part
+                mod_segments = mod_full.split(".")
+                attr_segments = attr_clean.split(".")
+                if (
+                    mod_segments
+                    and all(seg.isidentifier() for seg in mod_segments)
+                    and attr_segments
+                    and all(seg.isidentifier() for seg in attr_segments)
+                ):
+                    mod_part = mod_segments[-1]
+                    candidate = _sanitize_dns_label(mod_part)
+                    if candidate and candidate not in _CLI_RUNNER_NAMES:
+                        return candidate
     except Exception:
         pass
     return ""
@@ -205,8 +257,13 @@ def _infer_port_from_argv() -> Optional[int]:
     try:
         if not sys.argv:
             return None
-        stem = Path(sys.argv[0] or "").stem.lower()
-        if stem in ("yyds-mdns", "yyds_mdns", "pytest", "unittest"):
+        raw_arg0 = sys.argv[0] or ""
+        stem = Path(raw_arg0).stem.lower()
+        if (
+            stem in ("yyds-mdns", "yyds_mdns", "pytest", "unittest")
+            or "pytest" in raw_arg0.lower()
+            or "unittest" in raw_arg0.lower()
+        ):
             return None
 
         args = sys.argv[1:]
@@ -275,6 +332,10 @@ def MDNS(
     use_worker_lock: bool = True,
     verbose: bool = True,
     unique: bool = False,
+    suffix_length: int = 4,
+    allow_name_change: bool = False,
+    strict: bool = True,
+    watch_interval: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """
@@ -315,6 +376,10 @@ def MDNS(
             use_worker_lock=use_worker_lock,
             verbose=verbose,
             unique=unique,
+            suffix_length=suffix_length,
+            allow_name_change=allow_name_change,
+            strict=strict,
+            watch_interval=watch_interval,
             **kwargs,
         )
         return server_inst(app)
@@ -332,6 +397,10 @@ def MDNS(
             use_worker_lock=use_worker_lock,
             verbose=verbose,
             unique=unique,
+            suffix_length=suffix_length,
+            allow_name_change=allow_name_change,
+            strict=strict,
+            watch_interval=watch_interval,
             **kwargs,
         )
 
@@ -349,6 +418,10 @@ def MDNS(
             use_worker_lock=use_worker_lock,
             verbose=verbose,
             unique=unique,
+            suffix_length=suffix_length,
+            allow_name_change=allow_name_change,
+            strict=strict,
+            watch_interval=watch_interval,
             **kwargs,
         )
 
@@ -366,6 +439,10 @@ def MDNS(
             use_worker_lock=use_worker_lock,
             verbose=verbose,
             unique=unique,
+            suffix_length=suffix_length,
+            allow_name_change=allow_name_change,
+            strict=strict,
+            watch_interval=watch_interval,
             **kwargs,
         )
 
@@ -381,5 +458,9 @@ def MDNS(
         use_worker_lock=use_worker_lock,
         verbose=verbose,
         unique=unique,
+        suffix_length=suffix_length,
+        allow_name_change=allow_name_change,
+        strict=strict,
+        watch_interval=watch_interval,
         **kwargs,
     )

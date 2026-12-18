@@ -160,7 +160,7 @@ def _instantiate_sync_zeroconf(**kwargs: Any) -> Zeroconf:
         t.start()
         t.join()
         if "err" in holder:
-            raise holder["err"]
+            raise holder["err"] from None
         return holder["zc"]
 
 
@@ -276,6 +276,22 @@ class MDNSEngine:
             except Exception as err:
                 logger.debug("mDNS watcher tick error: %s", err)
 
+    def _sync_renamed_service_info(
+        self, zc: Zeroconf, info: ServiceInfo
+    ) -> ServiceInfo:
+        """
+        If Zeroconf renamed `info.name` during `allow_name_change=True`, construct a brand-new
+        ServiceInfo with the updated `server` & `server_key` and call `update_service` so
+        Zeroconf's internal registry cleanly indexes the new `.local.` A-record.
+        """
+        if self.allow_name_change and self.config.sync_from_service_info(info):
+            updated_info = self.config.to_service_info()
+            sync_update = getattr(zc, "update_service", None)
+            if callable(sync_update):
+                sync_update(updated_info)
+            return updated_info
+        return info
+
     def refresh(self) -> bool:
         """
         Re-probe LAN IP (in auto-IP mode) and dynamically update mDNS A-record if IP changed.
@@ -287,7 +303,7 @@ class MDNSEngine:
             if not self.is_registered or self._zeroconf is None:
                 # Recover if a previous manual refresh failed mid-transition while still holding lock
                 if self._lock_held and self._owner_pid == os.getpid():
-                    return self._start_once(from_watcher=True)
+                    return self._start_locked(from_watcher=True)
                 return False
 
             prev_ip = self.config.ip
@@ -311,13 +327,7 @@ class MDNSEngine:
                     new_info,
                     allow_name_change=self.allow_name_change,
                 )
-                if self.allow_name_change and self.config.sync_from_service_info(
-                    new_info
-                ):
-                    new_info.server = self.config.server
-                    sync_update = getattr(new_zc, "update_service", None)
-                    if callable(sync_update):
-                        sync_update(new_info)
+                new_info = self._sync_renamed_service_info(new_zc, new_info)
 
                 self._zeroconf = new_zc
                 self._service_info = new_info
@@ -329,98 +339,105 @@ class MDNSEngine:
                     self.config.ip,
                 )
                 return True
-            except BaseException as err:
+            except Exception as err:
                 if new_zc is not None:
                     try:
                         new_zc.close()
                     except Exception:
                         pass
                 self.config.ip = prev_ip
-                if isinstance(err, Exception):
-                    logger.warning(
-                        "Failed to refresh mDNS IP; will retry on next check: %s", err
-                    )
-                    return False
+                logger.warning(
+                    "Failed to refresh mDNS IP; will retry on next check: %s", err
+                )
+                return False
+            except BaseException:
+                if new_zc is not None:
+                    try:
+                        new_zc.close()
+                    except Exception:
+                        pass
+                self.config.ip = prev_ip
+                self._cleanup_resources()
                 raise
+
+    def _start_locked(self, from_watcher: bool = False) -> bool:
+        """Core registration logic. Caller MUST hold `self._op_lock`."""
+        self._reset_if_forked()
+        if self.is_registered:
+            return True
+
+        if self._worker_lock and not self._lock_held:
+            if not self._worker_lock.acquire():
+                logger.debug(
+                    "Worker lock already held. Skipping mDNS registration on this worker: %s",
+                    self.config.service_name,
+                )
+                if not from_watcher and self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            self._lock_held = True
+
+        self._owner_pid = os.getpid()
+        self._register_atexit()
+
+        try:
+            self.config.refresh_ip()
+            service_info = self.config.to_service_info()
+            zc = _create_zeroconf(self.config.ip)
+            self._service_info = service_info
+            self._zeroconf = zc
+            zc.register_service(
+                service_info,
+                allow_name_change=self.allow_name_change,
+            )
+            self._service_info = self._sync_renamed_service_info(zc, service_info)
+
+            self._is_registered = True
+            logger.info(
+                "mDNS service registered: %s (%s)", self.config.url, self.config.ip
+            )
+            if self.verbose:
+                print_banner(self.config.url, self.config.ip)
+            self._ensure_watcher()
+            return True
+        except NonUniqueNameException as err:
+            self._cleanup_resources()
+            if not self.strict or from_watcher:
+                logger.warning(
+                    "mDNS service conflict for '%s'; continuing without mDNS: %s",
+                    self.config.service_name,
+                    err,
+                )
+                if self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            raise MDNSServiceConflictError(
+                f"Service name '{self.config.service_name}' already exists in LAN."
+            ) from err
+        except Exception as err:
+            self._cleanup_resources()
+            if not self.strict or from_watcher:
+                logger.warning(
+                    "Failed to register mDNS service '%s'; continuing without mDNS: %s",
+                    self.config.service_name,
+                    err,
+                )
+                if self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            raise MDNSRegistrationError(
+                f"Failed to register mDNS service: {err}"
+            ) from err
+        except BaseException:
+            self._cleanup_resources()
+            raise
 
     def _start_once(self, from_watcher: bool = False) -> bool:
         with self._op_lock:
-            self._reset_if_forked()
-            if self.is_registered:
-                return True
-
-            if self._worker_lock and not self._lock_held:
-                if not self._worker_lock.acquire():
-                    logger.debug(
-                        "Worker lock already held. Skipping mDNS registration on this worker: %s",
-                        self.config.service_name,
-                    )
-                    if not from_watcher and self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                self._lock_held = True
-
-            self._owner_pid = os.getpid()
-            self._register_atexit()
-
-            try:
-                self.config.refresh_ip()
-                self._service_info = self.config.to_service_info()
-                self._zeroconf = _create_zeroconf(self.config.ip)
-                self._zeroconf.register_service(
-                    self._service_info,
-                    allow_name_change=self.allow_name_change,
-                )
-                if self.allow_name_change and self.config.sync_from_service_info(
-                    self._service_info
-                ):
-                    self._service_info.server = self.config.server
-                    sync_update = getattr(self._zeroconf, "update_service", None)
-                    if callable(sync_update):
-                        sync_update(self._service_info)
-
-                self._is_registered = True
-                logger.info(
-                    "mDNS service registered: %s (%s)", self.config.url, self.config.ip
-                )
-                if self.verbose:
-                    print_banner(self.config.url, self.config.ip)
-                self._ensure_watcher()
-                return True
-            except NonUniqueNameException as err:
-                self._cleanup_resources()
-                if not self.strict or from_watcher:
-                    logger.warning(
-                        "mDNS service conflict for '%s'; continuing without mDNS: %s",
-                        self.config.service_name,
-                        err,
-                    )
-                    if self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                raise MDNSServiceConflictError(
-                    f"Service name '{self.config.service_name}' already exists in LAN."
-                ) from err
-            except Exception as err:
-                self._cleanup_resources()
-                if not self.strict or from_watcher:
-                    logger.warning(
-                        "Failed to register mDNS service '%s'; continuing without mDNS: %s",
-                        self.config.service_name,
-                        err,
-                    )
-                    if self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                raise MDNSRegistrationError(
-                    f"Failed to register mDNS service: {err}"
-                ) from err
-            except BaseException:
-                self._cleanup_resources()
-                raise
+            return self._start_locked(from_watcher=from_watcher)
 
     def start(self) -> bool:
         """
@@ -469,7 +486,7 @@ class MDNSEngine:
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.stop()
 
 
@@ -580,9 +597,14 @@ class AsyncMDNSEngine:
     def _sync_cleanup(self) -> None:
         """Emergency synchronous cleanup on interpreter shutdown."""
         self._unregister_atexit()
-        if self._watch_task is not None and not self._watch_task.done():
-            self._watch_task.cancel()
+        task = self._watch_task
         self._watch_task = None
+        if task is not None:
+            try:
+                if not task.done():
+                    task.cancel()
+            except Exception:
+                pass
 
         is_owner = self._owner_pid is None or self._owner_pid == os.getpid()
         if is_owner and self._async_zeroconf is not None:
@@ -601,6 +623,22 @@ class AsyncMDNSEngine:
             self._worker_lock.release()
             self._lock_held = False
 
+    async def _sync_renamed_service_info(
+        self, azc: AsyncZeroconf, info: ServiceInfo
+    ) -> ServiceInfo:
+        """
+        If Zeroconf renamed `info.name` during `allow_name_change=True`, construct a brand-new
+        ServiceInfo with updated `server` & `server_key` and invoke `async_update_service`
+        so the internal registry cleanly indexes the new `.local.` A-record.
+        """
+        if self.allow_name_change and self.config.sync_from_service_info(info):
+            updated_info = self.config.to_service_info()
+            async_update = getattr(azc, "async_update_service", None)
+            if callable(async_update):
+                await async_update(updated_info)
+            return updated_info
+        return info
+
     async def refresh(self) -> bool:
         """
         Re-probe LAN IP (in auto-IP mode) and dynamically update mDNS A-record if IP changed.
@@ -610,8 +648,9 @@ class AsyncMDNSEngine:
         async with self._get_op_lock():
             self._reset_if_forked()
             if not self.is_registered or self._async_zeroconf is None:
+                # Call unlocked `_start_locked` directly — `asyncio.Lock` is NOT re-entrant!
                 if self._lock_held and self._owner_pid == os.getpid():
-                    return await self._start_once(from_watcher=True)
+                    return await self._start_locked(from_watcher=True)
                 return False
 
             prev_ip = self.config.ip
@@ -635,13 +674,7 @@ class AsyncMDNSEngine:
                     new_info,
                     allow_name_change=self.allow_name_change,
                 )
-                if self.allow_name_change and self.config.sync_from_service_info(
-                    new_info
-                ):
-                    new_info.server = self.config.server
-                    async_update = getattr(new_azc, "async_update_service", None)
-                    if callable(async_update):
-                        await async_update(new_info)
+                new_info = await self._sync_renamed_service_info(new_azc, new_info)
 
                 self._async_zeroconf = new_azc
                 self._service_info = new_info
@@ -653,103 +686,110 @@ class AsyncMDNSEngine:
                     self.config.ip,
                 )
                 return True
-            except BaseException as err:
+            except Exception as err:
                 if new_azc is not None:
                     try:
                         await new_azc.async_close()
                     except Exception:
                         pass
                 self.config.ip = prev_ip
-                if isinstance(err, Exception):
-                    logger.warning(
-                        "Failed to refresh async mDNS IP; will retry on next check: %s",
-                        err,
-                    )
-                    return False
+                logger.warning(
+                    "Failed to refresh async mDNS IP; will retry on next check: %s",
+                    err,
+                )
+                return False
+            except BaseException:
+                if new_azc is not None:
+                    try:
+                        await new_azc.async_close()
+                    except Exception:
+                        pass
+                self.config.ip = prev_ip
+                await self._cleanup_resources()
                 raise
+
+    async def _start_locked(self, from_watcher: bool = False) -> bool:
+        """Core async registration logic. Caller MUST hold `self._get_op_lock()`."""
+        self._reset_if_forked()
+        if self.is_registered:
+            return True
+
+        if self._worker_lock and not self._lock_held:
+            if not self._worker_lock.acquire():
+                logger.debug(
+                    "Worker lock already held. Skipping async mDNS registration on this worker: %s",
+                    self.config.service_name,
+                )
+                if not from_watcher and self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            self._lock_held = True
+
+        self._owner_pid = os.getpid()
+        self._register_atexit()
+
+        try:
+            self.config.refresh_ip()
+            service_info = self.config.to_service_info()
+            azc = _create_async_zeroconf(self.config.ip)
+            self._service_info = service_info
+            self._async_zeroconf = azc
+            await azc.async_register_service(
+                service_info,
+                allow_name_change=self.allow_name_change,
+            )
+            self._service_info = await self._sync_renamed_service_info(
+                azc, service_info
+            )
+
+            self._is_registered = True
+            logger.info(
+                "Async mDNS service registered: %s (%s)",
+                self.config.url,
+                self.config.ip,
+            )
+            if self.verbose:
+                print_banner(self.config.url, self.config.ip)
+            self._ensure_watcher()
+            return True
+        except NonUniqueNameException as err:
+            await self._cleanup_resources()
+            if not self.strict or from_watcher:
+                logger.warning(
+                    "Async mDNS service conflict for '%s'; continuing without mDNS: %s",
+                    self.config.service_name,
+                    err,
+                )
+                if self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            raise MDNSServiceConflictError(
+                f"Service name '{self.config.service_name}' already exists in LAN."
+            ) from err
+        except Exception as err:
+            await self._cleanup_resources()
+            if not self.strict or from_watcher:
+                logger.warning(
+                    "Failed to register async mDNS service '%s'; continuing without mDNS: %s",
+                    self.config.service_name,
+                    err,
+                )
+                if self.watch_interval > 0:
+                    self._register_atexit()
+                    self._ensure_watcher()
+                return False
+            raise MDNSRegistrationError(
+                f"Failed to register async mDNS service: {err}"
+            ) from err
+        except BaseException:
+            await self._cleanup_resources()
+            raise
 
     async def _start_once(self, from_watcher: bool = False) -> bool:
         async with self._get_op_lock():
-            self._reset_if_forked()
-            if self.is_registered:
-                return True
-
-            if self._worker_lock and not self._lock_held:
-                if not self._worker_lock.acquire():
-                    logger.debug(
-                        "Worker lock already held. Skipping async mDNS registration on this worker: %s",
-                        self.config.service_name,
-                    )
-                    if not from_watcher and self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                self._lock_held = True
-
-            self._owner_pid = os.getpid()
-            self._register_atexit()
-
-            try:
-                self.config.refresh_ip()
-                self._service_info = self.config.to_service_info()
-                self._async_zeroconf = _create_async_zeroconf(self.config.ip)
-                await self._async_zeroconf.async_register_service(
-                    self._service_info,
-                    allow_name_change=self.allow_name_change,
-                )
-                if self.allow_name_change and self.config.sync_from_service_info(
-                    self._service_info
-                ):
-                    self._service_info.server = self.config.server
-                    async_update = getattr(
-                        self._async_zeroconf, "async_update_service", None
-                    )
-                    if callable(async_update):
-                        await async_update(self._service_info)
-
-                self._is_registered = True
-                logger.info(
-                    "Async mDNS service registered: %s (%s)",
-                    self.config.url,
-                    self.config.ip,
-                )
-                if self.verbose:
-                    print_banner(self.config.url, self.config.ip)
-                self._ensure_watcher()
-                return True
-            except NonUniqueNameException as err:
-                await self._cleanup_resources()
-                if not self.strict or from_watcher:
-                    logger.warning(
-                        "Async mDNS service conflict for '%s'; continuing without mDNS: %s",
-                        self.config.service_name,
-                        err,
-                    )
-                    if self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                raise MDNSServiceConflictError(
-                    f"Service name '{self.config.service_name}' already exists in LAN."
-                ) from err
-            except Exception as err:
-                await self._cleanup_resources()
-                if not self.strict or from_watcher:
-                    logger.warning(
-                        "Failed to register async mDNS service '%s'; continuing without mDNS: %s",
-                        self.config.service_name,
-                        err,
-                    )
-                    if self.watch_interval > 0:
-                        self._register_atexit()
-                        self._ensure_watcher()
-                    return False
-                raise MDNSRegistrationError(
-                    f"Failed to register async mDNS service: {err}"
-                ) from err
-            except BaseException:
-                await self._cleanup_resources()
-                raise
+            return await self._start_locked(from_watcher=from_watcher)
 
     async def start(self) -> bool:
         """
@@ -803,5 +843,5 @@ class AsyncMDNSEngine:
         await self.start()
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.stop()

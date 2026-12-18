@@ -6,46 +6,55 @@ Supports both stateless classmethod calls and stateful context-managed instance 
 """
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import math
 import re
 import threading
 import time
+import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 from zeroconf import (
     IPVersion,
     ServiceBrowser,
     ServiceInfo,
+    ServiceListener,
     Zeroconf,
 )
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
-
-try:
-    from zeroconf import AddressResolverIPv4
-except ImportError:
-    # Python 3.8 uses zeroconf <= 0.132.x which predates AddressResolverIPv4
-    AddressResolverIPv4 = None  # type: ignore[misc, assignment]
 
 from yyds_mdns.core.engine import _create_async_zeroconf, _create_zeroconf
 from yyds_mdns.core.exceptions import MDNSResolutionTimeoutError, YYDSMDNSError
 from yyds_mdns.core.net_utils import is_valid_ipv4
 from yyds_mdns.core.service import (
+    encode_mdns_hostname,
     infer_url_scheme,
     normalize_host_name,
     normalize_service_type,
 )
 
+AddressResolverIPv4: Optional[Any]
+try:
+    from zeroconf import AddressResolverIPv4 as _AddressResolverIPv4
+
+    AddressResolverIPv4 = _AddressResolverIPv4
+except ImportError:
+    # Python 3.8 uses zeroconf <= 0.132.x which predates AddressResolverIPv4
+    AddressResolverIPv4 = None
+
 
 class _DualMethod:
-    """Descriptor allowing methods to be called either on MDNSResolver class or on an instance."""
+    """
+    Descriptor allowing methods to be called either on MDNSResolver class or on an instance
+    while preserving full function signature, type annotations, and docstrings.
+    """
 
     def __init__(self, func: Callable[..., Any]):
         self._func = func
 
     def __get__(self, instance: Any, owner: Any = None) -> Callable[..., Any]:
         target = owner if instance is None else instance
-        return lambda *args, **kwargs: self._func(target, *args, **kwargs)
+        return types.MethodType(self._func, target)
 
 
 def _validate_timeout(timeout: float) -> float:
@@ -182,10 +191,12 @@ def _build_full_service_name(name: str, stype: str) -> Tuple[str, str]:
 def _resolve_host_ipv4_sync(
     zc: Zeroconf, host_prefix: str, timeout_ms: int
 ) -> Optional[Dict[str, Any]]:
-    """Fallback mDNS A-record resolution for pure .local hosts (e.g. raspberrypi.local)."""
+    """Fallback mDNS A-record resolution for pure .local hosts (including IDNA Unicode names)."""
     if AddressResolverIPv4 is None or not isinstance(zc, Zeroconf):
         return None
-    host_fqdn = f"{host_prefix}.local."
+    host_fqdn = encode_mdns_hostname(host_prefix)
+    if not host_fqdn:
+        return None
     try:
         resolver = AddressResolverIPv4(host_fqdn)
         if resolver.load_from_cache(zc) or resolver.request(zc, timeout=timeout_ms):
@@ -204,10 +215,12 @@ def _resolve_host_ipv4_sync(
 async def _resolve_host_ipv4_async(
     zc: Zeroconf, host_prefix: str, timeout_ms: int
 ) -> Optional[Dict[str, Any]]:
-    """Async fallback mDNS A-record resolution for pure .local hosts."""
+    """Async fallback mDNS A-record resolution for pure .local hosts (including IDNA Unicode names)."""
     if AddressResolverIPv4 is None or not isinstance(zc, Zeroconf):
         return None
-    host_fqdn = f"{host_prefix}.local."
+    host_fqdn = encode_mdns_hostname(host_prefix)
+    if not host_fqdn:
+        return None
     try:
         resolver = AddressResolverIPv4(host_fqdn)
         if resolver.load_from_cache(zc) or await resolver.async_request(
@@ -220,12 +233,76 @@ async def _resolve_host_ipv4_async(
             ]
             if addrs:
                 return _format_host_record(host_fqdn, addrs)
+    except asyncio.CancelledError:
+        raise
     except Exception:
         pass
     return None
 
 
-class _DiscoveryListener:
+async def _async_resolve_service_or_host(
+    zc: Zeroconf,
+    stype: str,
+    full_service_name: str,
+    host_prefix: str,
+    timeout_ms: int,
+    total_sec: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Race DNS-SD service lookup against pure `.local` A-record lookup with early cancellation:
+    - If DNS-SD service resolves first, cancel the host A-record lookup immediately (~5ms).
+    - If host A-record resolves first, allow a brief grace period for SRV/TXT records before returning.
+    """
+    ainfo = AsyncServiceInfo(stype, full_service_name)
+    svc_task: asyncio.Task = asyncio.create_task(
+        ainfo.async_request(zc, timeout=timeout_ms)
+    )
+    host_task: asyncio.Task = asyncio.create_task(
+        _resolve_host_ipv4_async(zc, host_prefix, timeout_ms)
+    )
+    tasks = {svc_task, host_task}
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+
+        if svc_task in done:
+            if not svc_task.cancelled() and svc_task.exception() is None:
+                if svc_task.result():
+                    return _format_service_info(ainfo)
+            # Service lookup did not succeed -> wait for pure host fallback
+            return await host_task
+
+        # Host lookup finished first
+        host_res = (
+            host_task.result()
+            if (not host_task.cancelled() and host_task.exception() is None)
+            else None
+        )
+        if host_res is not None:
+            # Prefer full DNS-SD service record if it arrives within a short grace window
+            grace_sec = min(0.25, max(0.05, total_sec * 0.2))
+            done_grace, _ = await asyncio.wait({svc_task}, timeout=grace_sec)
+            if (
+                svc_task in done_grace
+                and not svc_task.cancelled()
+                and svc_task.exception() is None
+                and svc_task.result()
+            ):
+                return _format_service_info(ainfo)
+            return host_res
+
+        # Host lookup returned None -> wait for remaining service lookup
+        if await svc_task:
+            return _format_service_info(ainfo)
+        return None
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+class _DiscoveryListener(ServiceListener):
     """Thread-safe listener tracking active mDNS services (deduplicated & Goodbye-aware)."""
 
     def __init__(self) -> None:
@@ -269,8 +346,8 @@ class MDNSResolver:
         self._async_loop_lock: Optional[
             Tuple[asyncio.AbstractEventLoop, asyncio.Lock]
         ] = None
-        self._in_sync_cm = False
-        self._in_async_cm = False
+        self._sync_cm_depth = 0
+        self._async_cm_depth = 0
 
     def _get_async_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -281,7 +358,7 @@ class MDNSResolver:
     def close(self) -> None:
         """Close underlying synchronous Zeroconf instance if open."""
         with self._sync_lock:
-            self._in_sync_cm = False
+            self._sync_cm_depth = 0
             if self._zc is not None:
                 try:
                     self._zc.close()
@@ -292,7 +369,7 @@ class MDNSResolver:
     async def async_close(self) -> None:
         """Close underlying asynchronous AsyncZeroconf instance if open."""
         async with self._get_async_lock():
-            self._in_async_cm = False
+            self._async_cm_depth = 0
             if self._azc is not None:
                 try:
                     await self._azc.async_close()
@@ -302,35 +379,47 @@ class MDNSResolver:
 
     def __enter__(self) -> "MDNSResolver":
         with self._sync_lock:
-            self._in_sync_cm = True
-            if self._zc is None:
+            if self._sync_cm_depth == 0 and self._zc is None:
                 self._zc = _create_zeroconf()
+            self._sync_cm_depth += 1
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        should_close = False
+        with self._sync_lock:
+            if self._sync_cm_depth > 0:
+                self._sync_cm_depth -= 1
+            should_close = self._sync_cm_depth == 0
+        if should_close:
+            self.close()
 
     async def __aenter__(self) -> "MDNSResolver":
         async with self._get_async_lock():
-            self._in_async_cm = True
-            if self._azc is None:
+            if self._async_cm_depth == 0 and self._azc is None:
                 self._azc = _create_async_zeroconf()
+            self._async_cm_depth += 1
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        await self.async_close()
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        should_close = False
+        async with self._get_async_lock():
+            if self._async_cm_depth > 0:
+                self._async_cm_depth -= 1
+            should_close = self._async_cm_depth == 0
+        if should_close:
+            await self.async_close()
 
     def _acquire_sync_zc(self) -> Tuple[Zeroconf, bool]:
         """Return (zc, should_close_after_call)."""
         with self._sync_lock:
-            if self._in_sync_cm and self._zc is not None:
+            if self._sync_cm_depth > 0 and self._zc is not None:
                 return self._zc, False
         return _create_zeroconf(), True
 
     async def _acquire_async_zc(self) -> Tuple[AsyncZeroconf, bool]:
         """Return (azc, should_close_after_call)."""
         async with self._get_async_lock():
-            if self._in_async_cm and self._azc is not None:
+            if self._async_cm_depth > 0 and self._azc is not None:
                 return self._azc, False
         return _create_async_zeroconf(), True
 
@@ -354,8 +443,9 @@ class MDNSResolver:
             zc, owns_zc = _create_zeroconf(), True
 
         listener = _DiscoveryListener()
-        browser = ServiceBrowser(zc, stype, listener)
+        browser: Optional[ServiceBrowser] = None
         try:
+            browser = ServiceBrowser(zc, stype, listener)
             time.sleep(wait_sec)
             targets = listener.snapshot()
             if not targets:
@@ -381,7 +471,11 @@ class MDNSResolver:
                 resolved = list(pool.map(_fetch_one, targets))
             return [r for r in resolved if r is not None]
         finally:
-            browser.cancel()
+            if browser is not None:
+                try:
+                    browser.cancel()
+                except Exception:
+                    pass
             if owns_zc:
                 zc.close()
 
@@ -414,25 +508,29 @@ class MDNSResolver:
                 if cached.load_from_cache(zc) and cached.parsed_addresses():
                     return _format_service_info(cached)
 
+            zc_loop: Optional[asyncio.AbstractEventLoop] = getattr(zc, "loop", None)
             if (
                 fallback_host_lookup
                 and AddressResolverIPv4 is not None
                 and isinstance(zc, Zeroconf)
-                and getattr(zc, "loop", None) is not None
+                and zc_loop is not None
             ):
-
-                async def _parallel_lookup() -> Optional[Dict[str, Any]]:
-                    ainfo = AsyncServiceInfo(stype, full_service_name)
-                    svc_ok, host_res = await asyncio.gather(
-                        ainfo.async_request(zc, timeout=timeout_ms),
-                        _resolve_host_ipv4_async(zc, host_prefix, timeout_ms),
-                    )
-                    if svc_ok:
-                        return _format_service_info(ainfo)
-                    return host_res
-
-                fut = asyncio.run_coroutine_threadsafe(_parallel_lookup(), zc.loop)
-                res = fut.result(timeout=(total_sec + 1.0))
+                fut = asyncio.run_coroutine_threadsafe(
+                    _async_resolve_service_or_host(
+                        zc,
+                        stype,
+                        full_service_name,
+                        host_prefix,
+                        timeout_ms,
+                        total_sec,
+                    ),
+                    zc_loop,
+                )
+                try:
+                    res = fut.result(timeout=(total_sec + 1.0))
+                except FutureTimeoutError:
+                    fut.cancel()
+                    res = None
                 if res is not None:
                     return res
             else:
@@ -471,8 +569,9 @@ class MDNSResolver:
             azc, owns_azc = _create_async_zeroconf(), True
 
         listener = _DiscoveryListener()
-        browser = AsyncServiceBrowser(azc.zeroconf, stype, listener)
+        browser: Optional[AsyncServiceBrowser] = None
         try:
+            browser = AsyncServiceBrowser(azc.zeroconf, stype, listener)
             await asyncio.sleep(wait_sec)
             targets = listener.snapshot()
             if not targets:
@@ -495,7 +594,11 @@ class MDNSResolver:
             resolved = await asyncio.gather(*(_async_fetch_one(t) for t in targets))
             return [r for r in resolved if r is not None]
         finally:
-            await browser.async_cancel()
+            if browser is not None:
+                try:
+                    await browser.async_cancel()
+                except Exception:
+                    pass
             if owns_azc:
                 await azc.async_close()
 
@@ -530,14 +633,16 @@ class MDNSResolver:
                 and AddressResolverIPv4 is not None
                 and isinstance(azc.zeroconf, Zeroconf)
             ):
-                svc_ok, host_res = await asyncio.gather(
-                    info.async_request(azc.zeroconf, timeout=timeout_ms),
-                    _resolve_host_ipv4_async(azc.zeroconf, host_prefix, timeout_ms),
+                res = await _async_resolve_service_or_host(
+                    azc.zeroconf,
+                    stype,
+                    full_service_name,
+                    host_prefix,
+                    timeout_ms,
+                    total_sec,
                 )
-                if svc_ok:
-                    return _format_service_info(info)
-                if host_res:
-                    return host_res
+                if res is not None:
+                    return res
             else:
                 if await info.async_request(azc.zeroconf, timeout=timeout_ms):
                     return _format_service_info(info)

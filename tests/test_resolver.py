@@ -1,15 +1,17 @@
 # -*- coding:utf-8 -*-
 
 import asyncio
+import inspect
 import socket
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from zeroconf import ServiceInfo
+from zeroconf import DNSCache, ServiceInfo, Zeroconf
 
 from yyds_mdns.core.exceptions import MDNSResolutionTimeoutError
 from yyds_mdns.core.resolver import (
+    AddressResolverIPv4,
     MDNSResolver,
     _DiscoveryListener,
     _build_full_service_name,
@@ -217,6 +219,128 @@ class TestResolver(unittest.TestCase):
             )
             self.assertIsNotNone(res_py38)
             self.assertEqual(res_py38["port"], 8443)
+
+    def test_dual_method_preserves_signature_and_doc(self):
+        resolver = MDNSResolver()
+        for method_name in ("resolve", "discover", "async_resolve", "async_discover"):
+            cls_method = getattr(MDNSResolver, method_name)
+            inst_method = getattr(resolver, method_name)
+            self.assertTrue(cls_method.__doc__)
+            self.assertTrue(inst_method.__doc__)
+            cls_params = list(inspect.signature(cls_method).parameters.keys())
+            inst_params = list(inspect.signature(inst_method).parameters.keys())
+            self.assertIn("timeout", cls_params)
+            self.assertEqual(cls_params, inst_params)
+
+    def test_resolve_early_stop_speed_and_chinese_host_fallback(self):
+        from yyds_mdns.core.engine import MDNSEngine
+        from yyds_mdns.core.service import MDNSServiceConfig, encode_mdns_hostname
+
+        # 1. Resolving service with spaces must return immediately once DNS-SD resolves
+        # instead of waiting full timeout on nonexistent host fallback
+        cfg_space = MDNSServiceConfig(name="My Cool App", port=18110, ip="127.0.0.1")
+        with MDNSEngine(cfg_space, use_worker_lock=False, verbose=False):
+            t0 = time.monotonic()
+            res = MDNSResolver.resolve("My Cool App", timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertIsNotNone(res)
+            self.assertEqual(res["port"], 18110)
+            self.assertLess(elapsed, 0.9)
+
+        # 2. Chinese hostname encodes to IDNA Punycode for pure A-record host fallback
+        encoded = encode_mdns_hostname("客厅音箱")
+        self.assertEqual(encoded, f"{'客厅音箱'.encode('idna').decode('ascii')}.local.")
+
+        # Mocked AddressResolverIPv4 check (works on Python 3.8..3.13)
+        captured_servers = []
+
+        class FakeAddrResolver:
+            def __init__(self, server):
+                captured_servers.append(server)
+                self.server = server
+
+            def load_from_cache(self, zc):
+                return False
+
+            def request(self, zc, timeout=1000):
+                return True
+
+            def parsed_addresses(self, version=None):
+                return ["192.168.1.66"]
+
+        mock_zc = MagicMock(spec=Zeroconf)
+        mock_zc.loop = None
+        mock_zc.cache = DNSCache()
+        mock_zc.get_service_info.return_value = None
+        with patch(
+            "yyds_mdns.core.resolver._create_zeroconf", return_value=mock_zc
+        ), patch("yyds_mdns.core.resolver.AddressResolverIPv4", FakeAddrResolver):
+            res_cn = MDNSResolver.resolve(
+                "客厅音箱.local",
+                service_type="_nonexistent._tcp.local.",
+                timeout=0.3,
+            )
+            self.assertIsNotNone(res_cn)
+            self.assertEqual(res_cn["ip"], "192.168.1.66")
+            self.assertEqual(captured_servers, [encoded])
+
+        # Real loopback Chinese pure host fallback (when zeroconf has AddressResolverIPv4)
+        if AddressResolverIPv4 is not None:
+            cfg_cn = MDNSServiceConfig(name="客厅音箱", port=18111, ip="127.0.0.1")
+            with MDNSEngine(cfg_cn, use_worker_lock=False, verbose=False):
+                res_real_cn = MDNSResolver.resolve(
+                    "客厅音箱.local",
+                    service_type="_nonexistent._tcp.local.",
+                    timeout=1.5,
+                )
+                self.assertIsNotNone(res_real_cn)
+                self.assertEqual(res_real_cn["ip"], "127.0.0.1")
+
+    def test_reentrant_context_manager_and_browser_error_no_leak(self):
+        # Nested sync context manager must keep Zeroconf alive until outer exit
+        mock_zc = MagicMock()
+        with patch(
+            "yyds_mdns.core.resolver._create_zeroconf", return_value=mock_zc
+        ) as mock_factory:
+            with MDNSResolver() as r:
+                with r:
+                    mock_zc.close.assert_not_called()
+                mock_zc.close.assert_not_called()
+            mock_factory.assert_called_once()
+            mock_zc.close.assert_called_once()
+
+        # Nested async context manager must keep AsyncZeroconf alive until outer exit
+        async def run_nested_async():
+            mock_azc = MagicMock()
+            close_calls = []
+
+            async def _close():
+                close_calls.append(1)
+
+            mock_azc.async_close = _close
+            with patch(
+                "yyds_mdns.core.resolver._create_async_zeroconf",
+                return_value=mock_azc,
+            ):
+                async with MDNSResolver() as r:
+                    async with r:
+                        self.assertEqual(close_calls, [])
+                    self.assertEqual(close_calls, [])
+                self.assertEqual(close_calls, [1])
+
+        asyncio.run(run_nested_async())
+
+        # ServiceBrowser constructor exception must still close temporary Zeroconf
+        leak_zc = MagicMock()
+        with patch(
+            "yyds_mdns.core.resolver._create_zeroconf", return_value=leak_zc
+        ), patch(
+            "yyds_mdns.core.resolver.ServiceBrowser",
+            side_effect=RuntimeError("browser boom"),
+        ):
+            with self.assertRaises(RuntimeError):
+                MDNSResolver.discover(timeout=0.1)
+            leak_zc.close.assert_called_once()
 
 
 if __name__ == "__main__":

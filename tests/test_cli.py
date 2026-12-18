@@ -222,6 +222,48 @@ class TestCLI(unittest.TestCase):
         mock_engine.stop.assert_called_once()
         self.assertEqual(buf.getvalue().count("Gracefully stopped"), 1)
 
+    def test_run_watch_interval_and_case_insensitive_scan_and_wss_open(self):
+        args = self.parser.parse_args(
+            ["run", "-n", "app", "-p", "8000", "--watch-interval", "15"]
+        )
+        self.assertEqual(args.watch_interval, 15.0)
+
+        # Case-insensitive service type stripping in scan output
+        fake_svc = {
+            "name": "MyApp._HTTP._TCP.LOCAL.",
+            "type": "_http._tcp.local.",
+            "server": "myapp.local",
+            "ip": "192.168.1.10",
+            "port": 8000,
+            "url": "http://myapp.local:8000",
+            "properties": {},
+        }
+        buf = io.StringIO()
+        with patch(
+            "yyds_mdns.cli.MDNSResolver.discover", return_value=[fake_svc]
+        ), patch("sys.stdout", buf):
+            _cmd_scan(self.parser.parse_args(["scan", "--timeout", "0.2"]))
+        self.assertIn("MyApp", buf.getvalue())
+        self.assertNotIn("MyApp._HTTP", buf.getvalue())
+
+        # _cmd_open fallback scheme uses infer_url_scheme (e.g. wss:// for _wss._tcp.local.)
+        ws_res = {
+            "name": "ws-node._wss._tcp.local.",
+            "server": "ws-node.local",
+            "ip": "192.168.1.30",
+            "port": 9443,
+            "url": "",
+            "properties": {},
+        }
+        open_args = self.parser.parse_args(
+            ["open", "ws-node", "-t", "_wss._tcp.local.", "--timeout", "0.2"]
+        )
+        with patch("yyds_mdns.cli.MDNSResolver.resolve", return_value=ws_res), patch(
+            "webbrowser.open"
+        ) as mock_open, patch("sys.stdout", io.StringIO()):
+            _cmd_open(open_args)
+            mock_open.assert_called_once_with("wss://192.168.1.30:9443")
+
 
 if __name__ == "__main__":
     unittest.main()

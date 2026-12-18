@@ -172,6 +172,44 @@ class TestNetUtils(unittest.TestCase):
             self.assertNotEqual(s, "0001")
             self.assertEqual(len(s), 4)
 
+    def test_score_non_rfc1918_172_missing_ifaddr_and_multihomed_tiebreaker(self):
+        # Non-RFC1918 172.* public/routable IPs must score +200 (not 0), RFC1918 172.16-31 scores +600
+        self.assertEqual(score_adapter_ip("custom0", "172.100.1.5"), 200)
+        self.assertEqual(score_adapter_ip("custom0", "172.32.0.1"), 200)
+        self.assertEqual(score_adapter_ip("custom0", "172.16.0.5"), 600)
+        self.assertEqual(score_adapter_ip("custom0", "172.31.255.1"), 600)
+
+        # Explicit interface when ifaddr is unavailable must raise MDNSNetworkError
+        with patch("yyds_mdns.core.net_utils.ifaddr", None):
+            with self.assertRaises(MDNSNetworkError):
+                get_lan_ip(interface="eth0")
+
+        # Multi-homed tie-breaker prefers OS default route among equal-score physical NICs
+        fake_dual = [
+            SimpleNamespace(
+                name="eth0",
+                nice_name="eth0",
+                ips=[SimpleNamespace(ip="192.168.10.2", nice_name="eth0")],
+            ),
+            SimpleNamespace(
+                name="wlan0",
+                nice_name="wlan0",
+                ips=[SimpleNamespace(ip="192.168.20.5", nice_name="wlan0")],
+            ),
+        ]
+        with patch("yyds_mdns.core.net_utils.ifaddr") as mock_ifaddr, patch(
+            "yyds_mdns.core.net_utils._probe_outbound_ip", return_value="192.168.20.5"
+        ):
+            mock_ifaddr.get_adapters.return_value = fake_dual
+            self.assertEqual(get_lan_ip(), "192.168.20.5")
+
+        # Proxy TUN outbound IP (198.18.0.1) must NOT break tie-breaking or override physical NICs
+        with patch("yyds_mdns.core.net_utils.ifaddr") as mock_ifaddr, patch(
+            "yyds_mdns.core.net_utils._probe_outbound_ip", return_value="198.18.0.1"
+        ):
+            mock_ifaddr.get_adapters.return_value = fake_dual
+            self.assertEqual(get_lan_ip(), "192.168.10.2")
+
 
 if __name__ == "__main__":
     unittest.main()

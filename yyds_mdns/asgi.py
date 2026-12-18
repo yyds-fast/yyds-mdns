@@ -7,6 +7,7 @@ Supports all ASGI frameworks: FastAPI, Starlette, Litestar, Quart, Django ASGI, 
 
 from contextlib import asynccontextmanager
 import inspect
+import os
 from typing import Any, Callable, Dict, Optional
 
 from yyds_mdns.core.engine import AsyncMDNSEngine
@@ -39,6 +40,7 @@ class ASGIMDNS:
         use_worker_lock: bool = True,
         verbose: bool = True,
         unique: bool = False,
+        suffix_length: int = 4,
         allow_name_change: bool = False,
         strict: bool = True,
         watch_interval: float = 0.0,
@@ -55,6 +57,7 @@ class ASGIMDNS:
             properties=properties,
             server=server,
             unique=unique,
+            suffix_length=suffix_length,
             **kwargs,
         )
         self.use_worker_lock = use_worker_lock
@@ -70,7 +73,7 @@ class ASGIMDNS:
         self._hooked_native = False
         self._wrapped_inplace = False
         self._lifespan_seen = False
-        self._lazy_start_attempted = False
+        self._lazy_start_pid: Optional[int] = None
 
         if app is not None:
             self.init_app(app)
@@ -95,6 +98,12 @@ class ASGIMDNS:
 
     async def _start_and_sync(self) -> bool:
         ok = await self.engine.start()
+        self._sync_app_metadata(self.app)
+        return ok
+
+    async def refresh(self) -> bool:
+        """Dynamically re-probe LAN IP and update mDNS record if changed."""
+        ok = await self.engine.refresh()
         self._sync_app_metadata(self.app)
         return ok
 
@@ -141,47 +150,98 @@ class ASGIMDNS:
             app.router.lifespan_context = _mdns_lifespan
             self._hooked_native = True
 
-        # Strategy 2: Sanic listeners (compatible with both `(app)` and `(app, loop)`)
+        # Strategy 2: Sanic listeners (idempotent; compatible with both `(app)` and `(app, loop)`)
         elif hasattr(app, "before_server_start") and hasattr(app, "after_server_stop"):
+            try:
+                setattr(app, "_yyds_mdns_adapter", self)
+                if not getattr(app, "_yyds_mdns_sanic_hooked", False):
 
-            @app.before_server_start
-            async def _start_sanic(sanic_app, *args):
-                await self._start_and_sync()
+                    @app.before_server_start
+                    async def _start_sanic(sanic_app: Any, *args: Any) -> None:
+                        active: ASGIMDNS = getattr(sanic_app, "_yyds_mdns_adapter")
+                        await active._start_and_sync()
 
-            @app.after_server_stop
-            async def _stop_sanic(sanic_app, *args):
-                await self.engine.stop()
+                    @app.after_server_stop
+                    async def _stop_sanic(sanic_app: Any, *args: Any) -> None:
+                        active: ASGIMDNS = getattr(sanic_app, "_yyds_mdns_adapter")
+                        await active.engine.stop()
+
+                    setattr(app, "_yyds_mdns_sanic_hooked", True)
+            except (AttributeError, TypeError):
+
+                @app.before_server_start
+                async def _start_sanic_fallback(sanic_app: Any, *args: Any) -> None:
+                    await self._start_and_sync()
+
+                @app.after_server_stop
+                async def _stop_sanic_fallback(sanic_app: Any, *args: Any) -> None:
+                    await self.engine.stop()
 
             self._hooked_native = True
 
         elif hasattr(app, "register_listener"):
+            try:
+                setattr(app, "_yyds_mdns_adapter", self)
+                if not getattr(app, "_yyds_mdns_sanic_hooked", False):
 
-            async def _start_sanic_legacy(sanic_app, *args):
-                await self._start_and_sync()
+                    async def _start_sanic_legacy(sanic_app: Any, *args: Any) -> None:
+                        active: ASGIMDNS = getattr(sanic_app, "_yyds_mdns_adapter")
+                        await active._start_and_sync()
 
-            async def _stop_sanic_legacy(sanic_app, *args):
-                await self.engine.stop()
+                    async def _stop_sanic_legacy(sanic_app: Any, *args: Any) -> None:
+                        active: ASGIMDNS = getattr(sanic_app, "_yyds_mdns_adapter")
+                        await active.engine.stop()
 
-            app.register_listener(_start_sanic_legacy, "before_server_start")
-            app.register_listener(_stop_sanic_legacy, "after_server_stop")
+                    app.register_listener(_start_sanic_legacy, "before_server_start")
+                    app.register_listener(_stop_sanic_legacy, "after_server_stop")
+                    setattr(app, "_yyds_mdns_sanic_hooked", True)
+            except (AttributeError, TypeError):
+
+                async def _start_sanic_legacy_fallback(
+                    sanic_app: Any, *args: Any
+                ) -> None:
+                    await self._start_and_sync()
+
+                async def _stop_sanic_legacy_fallback(
+                    sanic_app: Any, *args: Any
+                ) -> None:
+                    await self.engine.stop()
+
+                app.register_listener(
+                    _start_sanic_legacy_fallback, "before_server_start"
+                )
+                app.register_listener(_stop_sanic_legacy_fallback, "after_server_stop")
+
             self._hooked_native = True
 
         # Strategy 3: aiohttp signals (idempotent across repeated init_app)
         elif hasattr(app, "on_startup") and hasattr(app, "on_cleanup"):
-            setattr(app, "_yyds_mdns_adapter", self)
-            if not getattr(app, "_yyds_mdns_aiohttp_hooked", False):
+            try:
+                setattr(app, "_yyds_mdns_adapter", self)
+                if not getattr(app, "_yyds_mdns_aiohttp_hooked", False):
 
-                async def _start_aiohttp(aio_app):
-                    active: ASGIMDNS = getattr(aio_app, "_yyds_mdns_adapter")
-                    await active._start_and_sync()
+                    async def _start_aiohttp(aio_app: Any) -> None:
+                        active: ASGIMDNS = getattr(aio_app, "_yyds_mdns_adapter")
+                        await active._start_and_sync()
 
-                async def _stop_aiohttp(aio_app):
-                    active: ASGIMDNS = getattr(aio_app, "_yyds_mdns_adapter")
-                    await active.engine.stop()
+                    async def _stop_aiohttp(aio_app: Any) -> None:
+                        active: ASGIMDNS = getattr(aio_app, "_yyds_mdns_adapter")
+                        await active.engine.stop()
 
-                app.on_startup.append(_start_aiohttp)
-                app.on_cleanup.append(_stop_aiohttp)
-                setattr(app, "_yyds_mdns_aiohttp_hooked", True)
+                    app.on_startup.append(_start_aiohttp)
+                    app.on_cleanup.append(_stop_aiohttp)
+                    setattr(app, "_yyds_mdns_aiohttp_hooked", True)
+            except (AttributeError, TypeError):
+
+                async def _start_aiohttp_fallback(aio_app: Any) -> None:
+                    await self._start_and_sync()
+
+                async def _stop_aiohttp_fallback(aio_app: Any) -> None:
+                    await self.engine.stop()
+
+                app.on_startup.append(_start_aiohttp_fallback)
+                app.on_cleanup.append(_stop_aiohttp_fallback)
+
             self._hooked_native = True
 
         # Strategy 4: Generic ASGI class instance (e.g. Django ASGIHandler, Litestar, Quart)
@@ -191,8 +251,11 @@ class ASGIMDNS:
         ):
             if getattr(app, "_yyds_mdns_wrapped", False):
                 # Re-binding onto an already wrapped instance: swap adapter reference without re-subclassing
-                setattr(app, "_yyds_mdns_adapter", self)
-                self._wrapped_inplace = True
+                try:
+                    setattr(app, "_yyds_mdns_adapter", self)
+                    self._wrapped_inplace = True
+                except (AttributeError, TypeError):
+                    pass
             else:
                 orig_cls = type(app)
                 orig_call = orig_cls.__call__
@@ -218,10 +281,16 @@ class ASGIMDNS:
                     _MDNSWrappedASGI.__qualname__ = orig_cls.__qualname__
                     _MDNSWrappedASGI.__module__ = orig_cls.__module__
                     setattr(app, "_yyds_mdns_adapter", self)
-                    setattr(app, "_yyds_mdns_wrapped", True)
-                    app.__class__ = _MDNSWrappedASGI
-                    self._wrapped_inplace = True
-                except TypeError:
+                    try:
+                        app.__class__ = _MDNSWrappedASGI
+                        setattr(app, "_yyds_mdns_wrapped", True)
+                        self._wrapped_inplace = True
+                    except (TypeError, AttributeError):
+                        try:
+                            delattr(app, "_yyds_mdns_adapter")
+                        except Exception:
+                            pass
+                except (TypeError, AttributeError):
                     pass
 
         self._sync_app_metadata(app)
@@ -232,20 +301,26 @@ class ASGIMDNS:
         Handle ASGI 3.0 lifespan directly when the wrapped application (e.g. Django ASGIHandler)
         does not implement the ASGI lifespan protocol.
         """
-        while True:
-            message = await receive()
-            msg_type = message.get("type")
-            if msg_type == "lifespan.startup":
-                try:
-                    await self._start_and_sync()
-                except Exception as exc:
-                    await send({"type": "lifespan.startup.failed", "message": str(exc)})
+        try:
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "lifespan.startup":
+                    try:
+                        await self._start_and_sync()
+                    except Exception as exc:
+                        await send(
+                            {"type": "lifespan.startup.failed", "message": str(exc)}
+                        )
+                        return
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg_type == "lifespan.shutdown":
+                    await self.engine.stop()
+                    await send({"type": "lifespan.shutdown.complete"})
                     return
-                await send({"type": "lifespan.startup.complete"})
-            elif msg_type == "lifespan.shutdown":
-                await self.engine.stop()
-                await send({"type": "lifespan.shutdown.complete"})
-                return
+        except BaseException:
+            await self.engine.stop()
+            raise
 
     async def _handle_asgi(
         self,
@@ -266,10 +341,11 @@ class ASGIMDNS:
             async def lifespan_receive() -> Dict[str, Any]:
                 nonlocal saw_startup, saw_shutdown
                 message = await receive()
-                if message["type"] == "lifespan.startup":
+                msg_type = message.get("type")
+                if msg_type == "lifespan.startup":
                     saw_startup = True
                     await self._start_and_sync()
-                elif message["type"] == "lifespan.shutdown":
+                elif msg_type == "lifespan.shutdown":
                     saw_shutdown = True
                 return message
 
@@ -282,23 +358,41 @@ class ASGIMDNS:
                     startup_failed = True
                 await send(message)
 
+            aborted = False
             try:
-                return await inner_app(scope, lifespan_receive, lifespan_send)
+                result = await inner_app(scope, lifespan_receive, lifespan_send)
+                if (
+                    not saw_startup
+                    and not saw_shutdown
+                    and not sent_startup_complete
+                    and not startup_failed
+                ):
+                    # Inner app returned immediately without participating in ASGI lifespan
+                    await self._run_standalone_lifespan(receive, send)
+                    return None
+                return result
             except Exception:
-                if saw_startup or sent_startup_complete:
-                    if self.engine.is_registered:
-                        await self.engine.stop()
+                if (
+                    saw_startup
+                    or saw_shutdown
+                    or sent_startup_complete
+                    or startup_failed
+                ):
+                    aborted = True
                     raise
                 # Inner app rejected lifespan scope before consuming startup (e.g. Django ASGIHandler)
                 await self._run_standalone_lifespan(receive, send)
                 return None
+            except BaseException:
+                aborted = True
+                raise
             finally:
-                if (saw_shutdown or startup_failed) and self.engine.is_registered:
+                if aborted or saw_shutdown or startup_failed or sent_startup_complete:
                     await self.engine.stop()
 
-        # One-shot lazy fallback when ASGI server runs with lifespan disabled (--lifespan off)
-        if not self._lifespan_seen and not self._lazy_start_attempted:
-            self._lazy_start_attempted = True
+        # One-shot per-process lazy fallback when ASGI server runs with lifespan disabled (--lifespan off)
+        if not self._lifespan_seen and self._lazy_start_pid != os.getpid():
+            self._lazy_start_pid = os.getpid()
             await self._start_and_sync()
 
         return await inner_app(scope, receive, send)

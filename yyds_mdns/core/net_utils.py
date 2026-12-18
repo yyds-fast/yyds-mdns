@@ -10,15 +10,19 @@ import os
 import platform
 import re
 import socket
+import sys
 import uuid
 from typing import Any, Iterable, List, Optional, Tuple
 
+from yyds_mdns.core.exceptions import MDNSNetworkError
+
+ifaddr: Optional[Any]
 try:
-    import ifaddr
+    import ifaddr as _ifaddr
+
+    ifaddr = _ifaddr
 except ImportError:
     ifaddr = None
-
-from yyds_mdns.core.exceptions import MDNSNetworkError
 
 # Interface names to ignore (virtual, bridge, docker, VPN, proxy TUNs, P2P)
 IGNORED_IFACE_PATTERNS = (
@@ -183,11 +187,8 @@ def is_ignored_ip(ip: str) -> bool:
         or ip == "255.255.255.255"
     ):
         return True
-    return (
-        ip.startswith("0.")
-        or ip.startswith("198.18.")  # RFC 2544 / Clash & Mihomo TUN Fake-IP
-        or ip.startswith("198.19.")
-    )
+    # 0.0.0.0/8 and RFC 2544 / Clash & Mihomo TUN Fake-IP (198.18.0.0/15)
+    return ip.startswith(("0.", "198.18.", "198.19."))
 
 
 def _has_physical_pattern(name: str) -> bool:
@@ -224,12 +225,13 @@ def score_adapter_ip(
     elif ip.startswith("10."):
         score += 800
     elif ip.startswith("172."):
+        is_rfc1918_172 = False
         try:
             second_octet = int(ip.split(".")[1])
-            if 16 <= second_octet <= 31:
-                score += 600
+            is_rfc1918_172 = 16 <= second_octet <= 31
         except (ValueError, IndexError):
             pass
+        score += 600 if is_rfc1918_172 else 200
     else:
         score += 200
 
@@ -313,6 +315,20 @@ def get_all_local_ips() -> List[str]:
     return ips if ips else ["127.0.0.1"]
 
 
+def _probe_outbound_ip(targets: Iterable[str]) -> Optional[str]:
+    """Query OS routing table via non-sending UDP connect to find primary egress IPv4."""
+    for target in targets:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((target, 80))
+                probed_ip = s.getsockname()[0]
+            if is_valid_ipv4(probed_ip) and not is_ignored_ip(probed_ip):
+                return probed_ip
+        except Exception:
+            continue
+    return None
+
+
 def get_lan_ip(
     preferred_ip: Optional[str] = None,
     interface: Optional[str] = None,
@@ -323,8 +339,8 @@ def get_lan_ip(
 
     1. If `preferred_ip` is specified (and not '0.0.0.0'), validates and returns it.
     2. If `interface` is specified, matches adapter name / FriendlyName / Description.
-    3. Scans all physical/virtual adapters, strictly filtering out
-       Docker bridges, loopbacks, VPNs, and proxy TUN devices (e.g. Mihomo/Clash).
+    3. Scans all physical/virtual adapters, strictly filtering out Docker bridges, loopbacks,
+       VPNs, and proxy TUN devices; breaks ties among multiple physical NICs using OS default route.
     4. Probes OS routing table via dummy UDP socket connection as fallback.
     5. Falls back to 127.0.0.1 if nothing else is available.
     """
@@ -337,7 +353,11 @@ def get_lan_ip(
         return preferred_ip
 
     # 2. Explicit interface (supports Linux/macOS name as well as Windows FriendlyName/Description/GUID)
-    if interface and ifaddr is not None:
+    if interface:
+        if ifaddr is None:
+            raise MDNSNetworkError(
+                f"Cannot bind to interface '{interface}': 'ifaddr' package is not installed."
+            )
         target_low = interface.strip().lower()
         for adapter in ifaddr.get_adapters():
             for ip_obj in adapter.ips:
@@ -351,19 +371,21 @@ def get_lan_ip(
     candidates = get_adapter_candidates()
     valid_candidates = [c for c in candidates if c[0] > 0]
     if valid_candidates:
+        if len(valid_candidates) > 1:
+            # On multi-homed hosts (e.g. LAN + isolated camera/USB NIC), prefer the
+            # valid non-blacklisted adapter that actually owns the OS default route.
+            top_score = valid_candidates[0][0]
+            tied_or_top = [c for c in valid_candidates if c[0] >= top_score - 200]
+            if len(tied_or_top) > 1:
+                routed_ip = _probe_outbound_ip((target_probe, "1.1.1.1"))
+                if routed_ip and any(c[2] == routed_ip for c in tied_or_top):
+                    return routed_ip
         return valid_candidates[0][2]
 
     # 4. Outbound socket probe fallback
-    targets = [target_probe, "1.1.1.1", "192.168.1.1", "10.0.0.1"]
-    for target in targets:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect((target, 80))
-                probed_ip = s.getsockname()[0]
-            if is_valid_ipv4(probed_ip) and not is_ignored_ip(probed_ip):
-                return probed_ip
-        except Exception:
-            continue
+    probed = _probe_outbound_ip((target_probe, "1.1.1.1", "192.168.1.1", "10.0.0.1"))
+    if probed:
+        return probed
 
     # 5. Non-ignored fallback from all candidates
     for c in candidates:
@@ -392,9 +414,8 @@ def _read_linux_interface_mac(interface: str) -> Optional[str]:
 
 def _get_system_machine_id() -> Optional[str]:
     """Retrieve platform-specific persistent hardware/OS machine identifier."""
-    system = platform.system()
     try:
-        if system == "Linux":
+        if sys.platform.startswith("linux"):
             for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
                 try:
                     with open(p, "r", encoding="utf-8") as f:
@@ -403,7 +424,7 @@ def _get_system_machine_id() -> Optional[str]:
                             return content
                 except FileNotFoundError:
                     continue
-        elif system == "Darwin":
+        elif sys.platform == "darwin":
             import subprocess
 
             out = subprocess.check_output(
@@ -419,7 +440,7 @@ def _get_system_machine_id() -> Optional[str]:
                         val = parts[-1].replace('"', "").strip()
                         if val:
                             return val
-        elif system == "Windows":
+        elif sys.platform == "win32":
             import winreg
 
             with winreg.OpenKey(

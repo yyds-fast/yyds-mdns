@@ -22,8 +22,10 @@ MAX_DNS_LABEL_BYTES = 63
 MAX_SERVICE_TYPE_BYTES = 15
 MAX_TXT_PAIR_BYTES = 255
 MAX_TXT_TOTAL_BYTES = 4000
+MAX_SUFFIX_LENGTH = 32
 _SERVICE_TYPE_LABEL_REGEX = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _ASCII_HOST_LABEL_REGEX = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_ALLOWED_CONFIG_KWARGS = frozenset({"unique_suffix"})
 
 
 def resolve_port(port: Optional[int] = None, default: int = 8000) -> int:
@@ -216,6 +218,18 @@ def _normalize_server_hostname(
     return result
 
 
+def encode_mdns_hostname(raw_host: str) -> Optional[str]:
+    """
+    Encode a host prefix (including internationalized Unicode labels) into a `.local.` FQDN
+    suitable for mDNS A-record queries, or return None if invalid.
+    """
+    try:
+        normalized = _normalize_server_hostname(raw_host, allow_fallback=False)
+        return f"{normalized}.local."
+    except YYDSMDNSError:
+        return None
+
+
 def _normalize_txt_properties(props: Optional[Dict[Any, Any]]) -> Dict[str, Any]:
     """
     Normalize TXT property keys to strings and validate RFC 6763 per-entry (<= 255 bytes)
@@ -257,12 +271,14 @@ def _normalize_txt_properties(props: Optional[Dict[Any, Any]]) -> Dict[str, Any]
 
 
 def _append_unique_suffix(base: str, suffix: str) -> str:
-    """Append -{suffix} while keeping label length <= 63 UTF-8 bytes."""
+    """Append -{suffix} while keeping label length <= 63 UTF-8 bytes and avoiding leading hyphens."""
     suffix_part = f"-{suffix}"
     max_base_bytes = MAX_DNS_LABEL_BYTES - len(suffix_part.encode("utf-8"))
     if max_base_bytes <= 0:
         raise YYDSMDNSError("Device suffix is too long for DNS label limit (63 bytes).")
-    trimmed_base = _truncate_utf8_bytes(base, max_base_bytes)
+    trimmed_base = _truncate_utf8_bytes(base.strip("-"), max_base_bytes).strip("-")
+    if not trimmed_base:
+        return f"service{suffix_part}"
     return f"{trimmed_base}{suffix_part}"
 
 
@@ -294,8 +310,24 @@ class MDNSServiceConfig:
         suffix_length: int = 4,
         **kwargs: Any,
     ):
+        unknown_kwargs = set(kwargs.keys()) - _ALLOWED_CONFIG_KWARGS
+        if unknown_kwargs:
+            names = ", ".join(repr(k) for k in sorted(unknown_kwargs))
+            raise TypeError(
+                f"MDNSServiceConfig() got unexpected keyword argument(s): {names}"
+            )
+
         if not isinstance(name, str) or not name.strip():
             raise YYDSMDNSError("Host or service name cannot be empty.")
+
+        if (
+            isinstance(suffix_length, bool)
+            or not isinstance(suffix_length, int)
+            or not (1 <= suffix_length <= MAX_SUFFIX_LENGTH)
+        ):
+            raise ValueError(
+                f"suffix_length must be an integer between 1 and {MAX_SUFFIX_LENGTH}, got {suffix_length!r}"
+            )
 
         self.raw_name = name
         self.interface = interface
@@ -344,9 +376,10 @@ class MDNSServiceConfig:
         if not is_valid_ipv4(self.ip) or self.ip in ("0.0.0.0", "255.255.255.255"):
             raise ValueError(f"Invalid IPv4 address: {self.ip}")
 
-        self.properties = _normalize_txt_properties(properties)
-        if self.device_suffix and "device_id" not in self.properties:
-            self.properties["device_id"] = self.device_suffix
+        merged_props: Dict[Any, Any] = dict(properties or {})
+        if self.device_suffix and "device_id" not in merged_props:
+            merged_props["device_id"] = self.device_suffix
+        self.properties = _normalize_txt_properties(merged_props)
 
         # Set server hostname (must end with .local. and be browser/IDNA resolvable)
         if server:

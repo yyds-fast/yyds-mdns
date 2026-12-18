@@ -62,6 +62,7 @@ class WSGIMDNS:
         auto_start: bool = True,
         verbose: bool = True,
         unique: bool = False,
+        suffix_length: int = 4,
         allow_name_change: bool = False,
         strict: bool = True,
         watch_interval: float = 0.0,
@@ -81,13 +82,14 @@ class WSGIMDNS:
             properties=properties,
             server=server,
             unique=unique,
+            suffix_length=suffix_length,
             **kwargs,
         )
         self.use_worker_lock = use_worker_lock
         self.auto_start = auto_start
         self.engine: Optional[MDNSEngine] = None
         self._init_lock = threading.Lock()
-        self._lazy_start_attempted = False
+        self._lazy_start_pid: Optional[int] = None
 
         if app is not None:
             self.init_app(app)
@@ -133,7 +135,7 @@ class WSGIMDNS:
         self._sync_app_metadata(app)
 
         if self.auto_start and not _is_dev_reloader_parent():
-            self._lazy_start_attempted = True
+            self._lazy_start_pid = os.getpid()
             self.start()
             self._sync_app_metadata(app)
 
@@ -152,14 +154,23 @@ class WSGIMDNS:
         if self.engine:
             self.engine.stop()
 
+    def refresh(self) -> bool:
+        """Dynamically re-probe LAN IP and update mDNS record if changed."""
+        if self.engine:
+            ok = self.engine.refresh()
+            self._sync_app_metadata(self.app)
+            return ok
+        return False
+
     def __call__(self, environ: Dict[str, Any], start_response: Callable) -> Any:
         """PEP 3333 standard WSGI application callable interface (zero-syscall fast path)."""
         if self.app is None:
             raise RuntimeError("WSGI application not provided to WSGIMDNS.")
-        if self.auto_start and not self._lazy_start_attempted:
+        if self.auto_start and self._lazy_start_pid != os.getpid():
             with self._init_lock:
-                if not self._lazy_start_attempted:
-                    self._lazy_start_attempted = True
+                pid = os.getpid()
+                if self._lazy_start_pid != pid:
+                    self._lazy_start_pid = pid
                     self.start()
         return self.app(environ, start_response)
 

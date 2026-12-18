@@ -502,6 +502,176 @@ class TestProtocols(unittest.TestCase):
 
         asyncio.run(run_async_unified())
 
+    def test_asgi_slotted_silent_lifespan_cancelled_and_sanic_idempotent(self):
+        # 1. __slots__ ASGI instance must NOT crash with AttributeError
+        class SlottedASGI:
+            __slots__ = ()
+
+            async def __call__(self, scope, receive, send):
+                if scope["type"] != "http":
+                    return
+                await send({"type": "http.response.start", "status": 200})
+
+        slotted = SlottedASGI()
+        mw = MDNS(
+            slotted,
+            name="slotted-asgi",
+            port=18120,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+        )
+        self.assertIsInstance(mw, ASGIMDNS)
+        self.assertFalse(mw._wrapped_inplace)
+
+        # 2. Pure ASGI app silently ignoring lifespan (returns None) still triggers standalone lifespan!
+        async def run_silent_lifespan():
+            in_q: asyncio.Queue = asyncio.Queue()
+            out_msgs = []
+            await in_q.put({"type": "lifespan.startup"})
+
+            async def receive():
+                return await in_q.get()
+
+            async def send(msg):
+                out_msgs.append(msg)
+                if msg["type"] == "lifespan.startup.complete":
+                    self.assertTrue(mw.is_registered)
+                    await in_q.put({"type": "lifespan.shutdown"})
+
+            await mw({"type": "lifespan"}, receive, send)
+            self.assertFalse(mw.is_registered)
+            self.assertEqual(
+                [m["type"] for m in out_msgs],
+                ["lifespan.startup.complete", "lifespan.shutdown.complete"],
+            )
+
+        asyncio.run(run_silent_lifespan())
+
+        # 3. CancelledError mid-lifespan must stop mDNS cleanly
+        async def hanging_lifespan_asgi(scope, receive, send):
+            if scope["type"] == "lifespan":
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                await receive()  # waits for shutdown (cancelled before arrival)
+
+        mw_cancel = ASGIMDNS(
+            hanging_lifespan_asgi,
+            name="cancel-lifespan-asgi",
+            port=18121,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+        )
+
+        async def run_cancelled_lifespan():
+            in_q: asyncio.Queue = asyncio.Queue()
+            started = asyncio.Event()
+            await in_q.put({"type": "lifespan.startup"})
+
+            async def receive():
+                return await in_q.get()
+
+            async def send(msg):
+                if msg["type"] == "lifespan.startup.complete":
+                    started.set()
+
+            task = asyncio.create_task(mw_cancel({"type": "lifespan"}, receive, send))
+            await started.wait()
+            self.assertTrue(mw_cancel.is_registered)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(mw_cancel.is_registered)
+
+        asyncio.run(run_cancelled_lifespan())
+
+        # 4. Sanic init_app must be idempotent (no duplicate listeners on re-bind)
+        class FakeSanicApp:
+            def __init__(self):
+                self.start_hooks = []
+                self.stop_hooks = []
+
+            def before_server_start(self, fn):
+                self.start_hooks.append(fn)
+                return fn
+
+            def after_server_stop(self, fn):
+                self.stop_hooks.append(fn)
+                return fn
+
+        sanic_app = FakeSanicApp()
+        MDNS(
+            sanic_app,
+            name="sanic-first",
+            port=18122,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+        )
+        m2 = MDNS(
+            sanic_app,
+            name="sanic-second",
+            port=18123,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+        )
+        self.assertEqual(len(sanic_app.start_hooks), 1)
+        self.assertEqual(len(sanic_app.stop_hooks), 1)
+
+        async def run_sanic_hooks():
+            await sanic_app.start_hooks[0](sanic_app)
+            self.assertTrue(m2.is_registered)
+            await sanic_app.stop_hooks[0](sanic_app)
+            self.assertFalse(m2.is_registered)
+
+        asyncio.run(run_sanic_hooks())
+
+    def test_dispatcher_gunicorn_bind_infer_typo_kwargs_and_refresh(self):
+        # Gunicorn -b 0.0.0.0:8000 must NOT infer '0' as service name
+        with patch(
+            "sys.argv",
+            ["gunicorn", "-b", "0.0.0.0:8000", "my_shop.wsgi:application"],
+        ):
+            self.assertEqual(infer_service_name(), "wsgi")
+
+        with patch("sys.argv", ["gunicorn", "my_shop.app:create_app()"]):
+            self.assertEqual(infer_service_name(), "app")
+
+        # Unknown typo kwargs must raise TypeError rather than being silently ignored
+        with self.assertRaises(TypeError):
+            MDNS(name="typo-test", port=8000, ip="127.0.0.1", protcol="https")
+        with self.assertRaises(TypeError):
+            MDNS(name="typo-test", port=8000, ip="127.0.0.1", worker_lock=False)
+
+        # WSGIMDNS fork-aware lazy start + refresh()
+        def wsgi_app(environ, start_response):
+            return [b"OK"]
+
+        mw_w = WSGIMDNS(
+            wsgi_app,
+            name="fork-wsgi-lazy",
+            port=18124,
+            ip="127.0.0.1",
+            use_worker_lock=False,
+            verbose=False,
+            auto_start=False,
+        )
+        mw_w.auto_start = True
+        with patch.object(mw_w, "start", return_value=True) as mock_start:
+            mw_w({}, lambda s, h: None)
+            mw_w({}, lambda s, h: None)
+            self.assertEqual(mock_start.call_count, 1)
+            # Simulate forked worker PID -> triggers one-shot lazy start in child
+            with patch("yyds_mdns.wsgi.os.getpid", return_value=os.getpid() + 42424):
+                mw_w({}, lambda s, h: None)
+                mw_w({}, lambda s, h: None)
+                self.assertEqual(mock_start.call_count, 2)
+
+        self.assertFalse(mw_w.refresh())
+
 
 if __name__ == "__main__":
     unittest.main()

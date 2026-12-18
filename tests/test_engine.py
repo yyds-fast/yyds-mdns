@@ -332,6 +332,184 @@ class TestMDNSEngine(unittest.TestCase):
         self.assertIn("http://test.local:8000/", output_str)
         self.assertIn("127.0.0.1", output_str)
 
+    def test_async_refresh_recovery_no_deadlock_and_cancelled_cleanup(self):
+        async def run_test():
+            from yyds_mdns.core.lock import WorkerLock
+
+            with patch(
+                "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.10"
+            ):
+                cfg = MDNSServiceConfig(name="async-recover-svc", port=18101)
+
+            def _make_ok_azc():
+                azc = MagicMock()
+
+                async def _noop(*a, **k):
+                    return None
+
+                azc.async_register_service = MagicMock(side_effect=_noop)
+                azc.async_unregister_service = MagicMock(side_effect=_noop)
+                azc.async_close = MagicMock(side_effect=_noop)
+                return azc
+
+            azc_ok1 = _make_ok_azc()
+            azc_fail = _make_ok_azc()
+
+            async def _fail_reg(*a, **k):
+                raise OSError("temporary network down")
+
+            azc_fail.async_register_service = MagicMock(side_effect=_fail_reg)
+            azc_ok2 = _make_ok_azc()
+
+            with patch(
+                "yyds_mdns.core.engine._create_async_zeroconf",
+                side_effect=[azc_ok1, azc_fail, azc_ok2],
+            ):
+                eng = AsyncMDNSEngine(cfg, use_worker_lock=True, verbose=False)
+                try:
+                    self.assertTrue(await eng.start())
+                    with patch(
+                        "yyds_mdns.core.service.get_lan_ip",
+                        return_value="192.168.1.50",
+                    ):
+                        # First refresh fails transiently -> unregistered
+                        self.assertFalse(
+                            await asyncio.wait_for(eng.refresh(), timeout=1.0)
+                        )
+                        self.assertFalse(eng.is_registered)
+
+                        # Second refresh MUST NOT deadlock on non-reentrant asyncio.Lock!
+                        self.assertTrue(
+                            await asyncio.wait_for(eng.refresh(), timeout=1.0)
+                        )
+                        self.assertTrue(eng.is_registered)
+                        self.assertEqual(cfg.ip, "192.168.1.50")
+                finally:
+                    await eng.stop()
+
+            # CancelledError during AsyncMDNSEngine.refresh() must release WorkerLock
+            with patch(
+                "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.10"
+            ):
+                cfg_c = MDNSServiceConfig(name="async-refresh-cancel", port=18102)
+
+            azc_init = _make_ok_azc()
+            azc_hang = _make_ok_azc()
+
+            async def _hang_reg(*a, **k):
+                await asyncio.sleep(5.0)
+
+            azc_hang.async_register_service = MagicMock(side_effect=_hang_reg)
+
+            with patch(
+                "yyds_mdns.core.engine._create_async_zeroconf",
+                side_effect=[azc_init, azc_hang],
+            ):
+                eng_c = AsyncMDNSEngine(cfg_c, use_worker_lock=True, verbose=False)
+                self.assertTrue(await eng_c.start())
+                with patch(
+                    "yyds_mdns.core.service.get_lan_ip", return_value="192.168.1.88"
+                ):
+                    task = asyncio.create_task(eng_c.refresh())
+                    await asyncio.sleep(0.03)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+                probe = WorkerLock(cfg_c.service_name)
+                self.assertTrue(probe.acquire())
+                probe.release()
+
+        asyncio.run(run_test())
+
+    def test_real_loopback_allow_name_change_updates_server_registry(self):
+        from zeroconf import DNSPointer, const
+        from yyds_mdns.core.engine import _create_async_zeroconf, _create_zeroconf
+
+        # 1. Sync engine real loopback conflict rename must re-index new server_key
+        cfg = MDNSServiceConfig(name="rename-sync-loop", port=18104, ip="127.0.0.1")
+        real_zc = _create_zeroconf("127.0.0.1")
+        real_zc.cache.async_add_records(
+            [
+                DNSPointer(
+                    "_http._tcp.local.",
+                    const._TYPE_PTR,
+                    const._CLASS_IN,
+                    120,
+                    "rename-sync-loop._http._tcp.local.",
+                )
+            ]
+        )
+        eng = MDNSEngine(
+            cfg, use_worker_lock=False, verbose=False, allow_name_change=True
+        )
+        try:
+            with patch("yyds_mdns.core.engine._create_zeroconf", return_value=real_zc):
+                self.assertTrue(eng.start())
+            self.assertEqual(cfg.name, "rename-sync-loop-2")
+            self.assertEqual(cfg.server, "rename-sync-loop-2.local.")
+            self.assertEqual(
+                len(
+                    real_zc.registry.async_get_infos_server("rename-sync-loop-2.local.")
+                ),
+                1,
+            )
+            self.assertEqual(
+                len(real_zc.registry.async_get_infos_server("rename-sync-loop.local.")),
+                0,
+            )
+        finally:
+            eng.stop()
+
+        # 2. Async engine real loopback conflict rename must also re-index new server_key
+        async def run_async_rename():
+            acfg = MDNSServiceConfig(
+                name="rename-async-loop", port=18106, ip="127.0.0.1"
+            )
+            real_azc = _create_async_zeroconf("127.0.0.1")
+            real_azc.zeroconf.cache.async_add_records(
+                [
+                    DNSPointer(
+                        "_http._tcp.local.",
+                        const._TYPE_PTR,
+                        const._CLASS_IN,
+                        120,
+                        "rename-async-loop._http._tcp.local.",
+                    )
+                ]
+            )
+            aeng = AsyncMDNSEngine(
+                acfg, use_worker_lock=False, verbose=False, allow_name_change=True
+            )
+            try:
+                with patch(
+                    "yyds_mdns.core.engine._create_async_zeroconf",
+                    return_value=real_azc,
+                ):
+                    self.assertTrue(await aeng.start())
+                self.assertEqual(acfg.name, "rename-async-loop-2")
+                self.assertEqual(acfg.server, "rename-async-loop-2.local.")
+                self.assertEqual(
+                    len(
+                        real_azc.zeroconf.registry.async_get_infos_server(
+                            "rename-async-loop-2.local."
+                        )
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    len(
+                        real_azc.zeroconf.registry.async_get_infos_server(
+                            "rename-async-loop.local."
+                        )
+                    ),
+                    0,
+                )
+            finally:
+                await aeng.stop()
+
+        asyncio.run(run_async_rename())
+
 
 if __name__ == "__main__":
     unittest.main()

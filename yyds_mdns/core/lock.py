@@ -4,19 +4,37 @@
 Multi-worker process lock to prevent duplicate mDNS broadcasts.
 """
 
+import hashlib
 import os
+import re
+import sys
 import tempfile
-from typing import Optional
+from typing import Any, Optional
 
+fcntl: Optional[Any]
 try:
-    import fcntl
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
 except ImportError:
     fcntl = None
 
+msvcrt: Optional[Any]
 try:
-    import msvcrt
+    import msvcrt as _msvcrt
+
+    msvcrt = _msvcrt
 except ImportError:
     msvcrt = None
+
+
+def _short_key_hash(key: str) -> str:
+    """Deterministic FIPS-safe 8-char hex hash to prevent filename collisions and length overflows."""
+    data = key.encode("utf-8", errors="replace")
+    try:
+        return hashlib.md5(data, usedforsecurity=False).hexdigest()[:8]
+    except TypeError:
+        return hashlib.md5(data).hexdigest()[:8]
 
 
 def _get_user_scope() -> str:
@@ -24,7 +42,7 @@ def _get_user_scope() -> str:
     if hasattr(os, "geteuid"):
         return str(os.geteuid())
     user = os.environ.get("USERNAME") or os.environ.get("USER") or "default"
-    return "".join(c if c.isalnum() else "_" for c in user)
+    return "".join(c if c.isascii() and c.isalnum() else "_" for c in user)
 
 
 class WorkerLock:
@@ -35,16 +53,19 @@ class WorkerLock:
 
     Safety guarantees:
     - Scoped per OS user to avoid multi-user /tmp EACCES permission collisions.
+    - Uses ASCII prefix + hash suffix to prevent collisions (e.g. `my.app` vs `my_app`) and 255B path limits.
     - Does not unlink the lockfile after unlock, avoiding the POSIX flock+unlink inode race.
     - Seeks to byte 0 before Windows msvcrt unlock so byte-range lock releases cleanly.
     - Tracks owner PID so forked children close inherited FDs without unlocking parent's flock.
     """
 
     def __init__(self, key: str):
-        safe_key = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in key)
+        safe_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "_", key).strip("_")[:48] or "svc"
+        key_hash = _short_key_hash(key)
         user_scope = _get_user_scope()
         self.lock_file_path = os.path.join(
-            tempfile.gettempdir(), f"yyds_mdns_{user_scope}_{safe_key}.lock"
+            tempfile.gettempdir(),
+            f"yyds_mdns_{user_scope}_{safe_prefix}_{key_hash}.lock",
         )
         self._fd: Optional[int] = None
         self._is_locked = False
@@ -75,9 +96,9 @@ class WorkerLock:
         open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(self.lock_file_path, open_flags, 0o600)
-            if fcntl:
+            if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt:
+            elif sys.platform == "win32" and msvcrt is not None:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
 
@@ -112,9 +133,9 @@ class WorkerLock:
         is_owner = self._owner_pid == os.getpid()
         if is_owner:
             try:
-                if fcntl:
+                if fcntl is not None:
                     fcntl.flock(self._fd, fcntl.LOCK_UN)
-                elif msvcrt:
+                elif sys.platform == "win32" and msvcrt is not None:
                     os.lseek(self._fd, 0, os.SEEK_SET)
                     msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
             except OSError:
@@ -131,5 +152,5 @@ class WorkerLock:
     def __enter__(self) -> bool:
         return self.acquire()
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.release()

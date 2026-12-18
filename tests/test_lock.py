@@ -89,6 +89,21 @@ class TestWorkerLock(unittest.TestCase):
             parent_lock.release()
             other_lock.release()
 
+    def test_lock_no_collision_between_similar_service_names(self):
+        lock_dot = WorkerLock("my.api._http._tcp.local.")
+        lock_under = WorkerLock("my_api._http._tcp.local.")
+        self.assertNotEqual(lock_dot.lock_file_path, lock_under.lock_file_path)
+
+        try:
+            self.assertTrue(lock_dot.acquire())
+            self.assertTrue(lock_under.acquire())
+        finally:
+            lock_dot.release()
+            lock_under.release()
+
+        long_lock = WorkerLock("a" * 300)
+        self.assertLessEqual(len(os.path.basename(long_lock.lock_file_path)), 100)
+
 
 if __name__ == "__main__":
     unittest.main()

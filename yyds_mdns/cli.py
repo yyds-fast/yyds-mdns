@@ -19,7 +19,7 @@ from yyds_mdns.core.net_utils import (
     get_lan_ip,
 )
 from yyds_mdns.core.resolver import MDNSResolver
-from yyds_mdns.core.service import MDNSServiceConfig
+from yyds_mdns.core.service import MDNSServiceConfig, infer_url_scheme
 
 
 def _format_ip_port(ip: object, port: object) -> str:
@@ -54,11 +54,13 @@ def _cmd_run(args: argparse.Namespace) -> None:
         unique=getattr(args, "unique", False),
     )
     allow_name_change = getattr(args, "allow_name_change", False)
+    watch_interval = getattr(args, "watch_interval", 0.0)
     engine = MDNSEngine(
         config,
         use_worker_lock=False,
         verbose=False,
         allow_name_change=allow_name_change,
+        watch_interval=watch_interval,
     )
 
     stop_event = threading.Event()
@@ -173,7 +175,7 @@ def _cmd_scan(args: argparse.Namespace) -> None:
         svc_type = s.get("type") or ""
         short_name = (
             raw_name[: -(len(svc_type) + 1)]
-            if svc_type and raw_name.endswith(f".{svc_type}")
+            if svc_type and raw_name.lower().endswith(f".{svc_type.lower()}")
             else raw_name
         )
         url = s.get("url") or "N/A"
@@ -275,7 +277,7 @@ def _cmd_open(args: argparse.Namespace) -> None:
         url = service.get("url")
         addr = _format_ip_port(service.get("ip"), service.get("port"))
         if not url and service.get("ip") and service.get("port"):
-            scheme = "https" if "https" in stype else "http"
+            scheme = infer_url_scheme(stype)
             url = f"{scheme}://{addr}"
 
         if not url:
@@ -352,6 +354,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="Attach TXT metadata KEY=VALUE (repeatable, e.g. -P version=1.0 -P env=prod)",
+    )
+    run_parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=0.0,
+        help="Background LAN IP change polling interval in seconds (0 disables watching, e.g. 15)",
     )
 
     # Command: scan / discover

@@ -164,6 +164,27 @@ class TestService(unittest.TestCase):
         self.assertEqual(config.host_name, f"cluster-node-{config.device_suffix}.local")
         self.assertEqual(config.properties.get("device_id"), config.device_suffix)
 
+    def test_strict_kwargs_suffix_length_and_hyphen_unique_name(self):
+        # Unknown typo kwargs raise TypeError
+        with self.assertRaises(TypeError):
+            MDNSServiceConfig(name="app", port=8000, ip="127.0.0.1", protcol="https")
+
+        # Invalid suffix_length values raise ValueError
+        for bad_len in (0, -2, 33, True):
+            with self.assertRaises(ValueError):
+                MDNSServiceConfig(
+                    name="app",
+                    port=8000,
+                    ip="127.0.0.1",
+                    unique=True,
+                    suffix_length=bad_len,  # type: ignore[arg-type]
+                )
+
+        # Pure-hyphen base name with unique=True avoids invalid leading hyphen
+        cfg_hyph = MDNSServiceConfig(name="---", port=8000, ip="127.0.0.1", unique=True)
+        self.assertEqual(cfg_hyph.name, f"service-{cfg_hyph.device_suffix}")
+        self.assertFalse(cfg_hyph.name.startswith("-"))
+
 
 if __name__ == "__main__":
     unittest.main()

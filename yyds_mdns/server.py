@@ -6,6 +6,7 @@ Universal standalone controller, context manager (sync & async), and decorator f
 
 import asyncio
 import functools
+import inspect
 import threading
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -77,15 +78,17 @@ class MDNSServer:
     def engine(self) -> MDNSEngine:
         """Lazily instantiated synchronous engine."""
         if self._sync_engine is None:
-            self._sync_engine = MDNSEngine(
-                config=self.config,
-                use_worker_lock=self.use_worker_lock,
-                auto_atexit=True,
-                verbose=self.verbose,
-                allow_name_change=self.allow_name_change,
-                strict=self.strict,
-                watch_interval=self.watch_interval,
-            )
+            with self._sync_lock:
+                if self._sync_engine is None:
+                    self._sync_engine = MDNSEngine(
+                        config=self.config,
+                        use_worker_lock=self.use_worker_lock,
+                        auto_atexit=True,
+                        verbose=self.verbose,
+                        allow_name_change=self.allow_name_change,
+                        strict=self.strict,
+                        watch_interval=self.watch_interval,
+                    )
         return self._sync_engine
 
     @property
@@ -134,15 +137,17 @@ class MDNSServer:
     async def async_start(self) -> bool:
         """Start mDNS broadcast asynchronously."""
         if self._async_engine is None:
-            self._async_engine = AsyncMDNSEngine(
-                config=self.config,
-                use_worker_lock=self.use_worker_lock,
-                auto_atexit=True,
-                verbose=self.verbose,
-                allow_name_change=self.allow_name_change,
-                strict=self.strict,
-                watch_interval=self.watch_interval,
-            )
+            with self._sync_lock:
+                if self._async_engine is None:
+                    self._async_engine = AsyncMDNSEngine(
+                        config=self.config,
+                        use_worker_lock=self.use_worker_lock,
+                        auto_atexit=True,
+                        verbose=self.verbose,
+                        allow_name_change=self.allow_name_change,
+                        strict=self.strict,
+                        watch_interval=self.watch_interval,
+                    )
         return await self._async_engine.start()
 
     async def async_stop(self) -> None:
@@ -188,7 +193,11 @@ class MDNSServer:
 
     # Decorator support for functions and coroutines
     def __call__(self, func: Callable[..., Any]) -> Callable[..., Any]:
-        if asyncio.iscoroutinefunction(func):
+        call_attr = getattr(func, "__call__", None)
+        is_coro = inspect.iscoroutinefunction(func) or (
+            call_attr is not None and inspect.iscoroutinefunction(call_attr)
+        )
+        if is_coro:
 
             @functools.wraps(func)
             async def async_wrapped(*args: Any, **kwargs: Any) -> Any:
